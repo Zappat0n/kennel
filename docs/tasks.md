@@ -1,6 +1,6 @@
 # Kennel — Task Plan
 
-- **Status:** v0.1 implemented on disk; v0.2 in progress. T-v01-01 (binary skeleton and CI), T-v01-02 (config and secret loading), T-v01-03 (one provider call with a recorded mock), T-v01-04 (`kennel ask`), T-v01-05 (the run's trace lines), T-v02-01 (tool definition, schema and the calculator), T-v02-02 (registry, allowlist and dispatch) and T-v02-03 (tool-call round trip in `kennel ask`) are implemented on disk. CI has not run for T-v01-02 through T-v02-03. `kennel provider check` makes one real chat call; `kennel ask` sends the tool definitions with its request, runs every requested tool through the registry, prints each call as `[tool] <name> <args> -> <result>` on stderr and calls the provider again, up to eight times, summing usage into the final `tokens:` line; `kennel ask --trace` writes its numbered lines to stderr, so stdout stays answer-only; `kennel tool schema calculator` prints the definition derived from the argument type, `kennel tool run calculator --args '<json>'` runs it without a provider call, and `kennel tools list` prints one line per callable tool. The previous tree — domain types, event schema, tool registry, the crate layout — was deleted on 2026-12-10 because it shipped before anything could run.
+- **Status:** v0.1 implemented on disk; v0.2 in progress. T-v01-01 (binary skeleton and CI), T-v01-02 (config and secret loading), T-v01-03 (one provider call with a recorded mock), T-v01-04 (`kennel ask`), T-v01-05 (the run's trace lines), T-v02-01 (tool definition, schema and the calculator), T-v02-02 (registry, allowlist and dispatch), T-v02-03 (tool-call round trip in `kennel ask`) and T-v02-04 (MCP client and namespaced tools) are implemented on disk. CI has not run for T-v01-02 through T-v02-04. `kennel provider check` makes one real chat call; `kennel ask` sends the tool definitions with its request, runs every requested tool through the registry, prints each call as `[tool] <name> <args> -> <result>` on stderr and calls the provider again, up to eight times, summing usage into the final `tokens:` line; `kennel ask --trace` writes its numbered lines to stderr, so stdout stays answer-only; `kennel tool schema calculator` prints the definition derived from the argument type, `kennel tool run calculator --args '<json>'` runs it without a provider call, and `kennel tools list` prints one line per callable tool; `kennel mcp list --command '<cmd>'` speaks newline-delimited JSON-RPC 2.0 to a stdio MCP server, namespaces every tool as `mcp:<server>:<tool>` with the server's `inputSchema` unchanged, and prints them aligned, while `kennel ask --mcp '<cmd>'` registers those tools alongside `calculator` for the same bounded loop. The previous tree — domain types, event schema, tool registry, the crate layout — was deleted on 2026-12-10 because it shipped before anything could run.
 - **Order:** the order is the project's own. Each version is runnable on its own and depends only on the versions before it; no type, module or abstraction exists before the version that uses it. `docs/prd.md` §8 is the authority on order.
 - **What this file is:** the work breakdown. `docs/prd.md` is *what* and *why*; `docs/architecture.md` is *how*; `docs/adr/` records decisions; this file is *what to build next, in what order, and how to prove it*.
 
@@ -52,13 +52,13 @@ The same table appears in `docs/prd.md` §8. Edit both together.
 | Version | Ships | Gate |
 |---|---|---|
 | v0.1 | binary `kennel`, config/secrets, one OpenAI-compatible chat call, `kennel ask "<prompt>"` printing the answer and token usage | `kennel ask "What is 2 + 2?"` prints `4` and a `tokens: prompt=… completion=…` line |
-| v0.2 | tool definition + JSON schema, built-in tools, tool-call round trip, MCP client | `kennel ask "What is 1234 * 5678? Use the calculator."` prints the `calculator` call, `7006652`, then the answer |
+| v0.2 | tool definition + JSON schema, built-in tools, tool-call round trip, stdio MCP client | `kennel ask "What is 1234 * 5678? Use the calculator."` prints the `calculator` call, `7006652`, then the answer |
 | v0.3 | `ExecutionContext`, event log, ReAct loop, CLI trace, max-steps and error-as-observation | `kennel ask "<multi-step question>" --trace` prints at least three ordered steps and one final answer |
 | v0.4 | RAG: ingest, chunk, embed, cosine + FTS fallback, citations | `kennel ask "<question from the corpus>" --corpus fixtures/corpus` prints an answer citing `file#chunk` |
 | v0.5 | sessions, context strategies, long-term memory | `kennel ask --session demo "What is my name?"` prints the name after a fresh process |
 | v0.6 | plan and reflect tools | `kennel ask "<task>" --plan --reflect --trace` prints the plan and a recovered failure |
 | v0.7 | sandbox, workspace, skills | `kennel sandbox run fixtures/wordcount.wasm --input '{"text":"a b c"}'` prints the result and `fuel_used=…` |
-| v0.8 | multi-agent workflows + **platform begins**: persistence, run/event store, dashboard, auth, budgets, approvals, schedules | `kennel runs tree <parent-id>` prints the parent run and its three children |
+| v0.8 | multi-agent workflows + **platform begins**: persistence, run/event store, dashboard, auth, budgets, approvals, schedules, HTTP MCP transport | `kennel runs tree <parent-id>` prints the parent run and its three children |
 | v0.9 | datasets, rubrics, LLM judge, regression gate | `kennel eval gate --dataset smoke --version 3 --min-score 0.8` exits 1 and names the failing case |
 | v1.0 | retention, container, backup, soak, hardening | `kennel soak --hours 24` prints `soak ok` with peak RSS inside the budget; `kennel backup restore --verify` prints `checksum ok` |
 
@@ -228,16 +228,18 @@ The next step is action. This version lets the model ask for a tool, runs the to
 ### T-v02-04 — MCP client and namespaced tools
 
 - **Reqs:** FR-403
-- **Do:** an MCP client over stdio; tools listed at connect time and exposed as `mcp:<server>:<tool>`; the server's `inputSchema` passed through unmodified; per-call timeout; child process reaped; `kennel mcp list --command "<cmd>"` and `kennel ask --mcp "<cmd>"`.
+- **Do:** an MCP client over stdio; tools listed at connect time and exposed as `mcp:<server>:<tool>`; the server's `inputSchema` passed through unmodified; per-call timeout; child process reaped; `kennel mcp list --command "<cmd>"` and `kennel ask --mcp "<cmd>"`. Stdio only; the HTTP transport is T-v08-09.
 - **Proof:**
   ```
-  $ kennel mcp list --command "npx -y @modelcontextprotocol/server-everything"
-  mcp:everything:echo   Echo the input
-  mcp:everything:add    Add two numbers
-  $ kennel ask --mcp "npx -y @modelcontextprotocol/server-everything" "Add 2 and 3 with the add tool."
-  5
+  $ kennel mcp list --command "python3 tests/fixtures/mcp/stub.py"
+  mcp:stub:add   Add two numbers
+  mcp:stub:echo  Echo the input
+  $ kennel ask --mcp "python3 tests/fixtures/mcp/stub.py" "Add 2 and 3 with the add tool."
+  2 + 3 = **5**
+  tokens: prompt=958 completion=86 total=1044
   ```
-- **Mock:** an in-repo stdio stub server exposes two tools; asserts listing, namespacing, a successful call, and that a dead command yields `tool error: server exited`; a test asserts the child is reaped.
+  The listing is deterministic against the committed stub. The `ask` answer and token counts come from the configured provider and vary per call; the model chooses the tool. Any MCP server works — the stub keeps this proof reproducible.
+- **Mock:** an in-repo stdio stub server exposes two tools; asserts listing, namespacing, a successful call, and that a dead command is a typed `server exited` error, not a crash; a test asserts the child is reaped.
 - **Done:** list and call as above; namespacing holds; a dead server is a tool error, not a crash; no zombie process.
 
 ### T-v02-05 — Network and time tools
@@ -757,6 +759,7 @@ Multi-agent orchestration is the last capability, and the point where the platfo
 | T-v08-06 | Dashboard, run tree and screens | L | T-v08-05 |
 | T-v08-07 | Budgets and schedules | L | T-v08-05 |
 | T-v08-08 | Approvals inbox and expiry | M | T-v08-05 |
+| T-v08-09 | MCP via `rmcp`: HTTP and client replacement | M | T-v02-04 |
 
 ### T-v08-01 — Sequential, parallel and loop workflows
 
@@ -877,6 +880,20 @@ Multi-agent orchestration is the last capability, and the point where the platfo
   ```
 - **Mock:** approve, deny and expire flows; a double decision is rejected; the worker exits without consuming a step.
 - **Done:** three flows correct; decision immutable; the trace shows the decision once.
+
+### T-v08-09 — MCP via `rmcp`: HTTP transport and client replacement
+
+- **Reqs:** FR-403
+- **Do:** adopt `rmcp` (client, stdio and streamable-HTTP transports) and replace the hand-written transport in `src/mcp.rs` for both transports at once. v0.8 already brings tokio with the platform, so the runtime cost is no longer incremental. Delete the hand-written JSON-RPC framing and handshake. Keep the observable contract unchanged: `mcp:<server>:<tool>` namespacing, the server's `inputSchema` passed through unmodified, per-call timeout, typed tool observations, `kennel mcp list --command|--url`, `kennel ask --mcp|--mcp-url`, and `--name`. Map `rmcp` errors into the existing `ToolError` path.
+- **Proof:**
+  ```
+  $ kennel mcp list --url http://127.0.0.1:8765/mcp
+  mcp:remote:add   Add two numbers
+  $ kennel ask --mcp-url http://127.0.0.1:8765/mcp "Add 2 and 3 with the add tool."
+  5
+  ```
+- **Mock:** an `rmcp` server (the crate's server feature) over stdio and streamable HTTP; asserts listing, a call, a typed timeout, and a dead endpoint as a tool error; asserts the hand-written framing is gone from `src/mcp.rs`.
+- **Done:** both transports run through `rmcp`; the hand-written transport is deleted; namespacing, schema pass-through and error observations are unchanged; ADR 0004's supersession is recorded.
 
 ---
 
@@ -1044,4 +1061,5 @@ No new capability. The system that exists must survive a day, a restart and a di
 - **No HTTP server, database schema for runs, dashboard, auth, budgets, approvals inbox or scheduler before v0.8.** The v0.4/v0.5 state file is CLI state.
 - **No crate split before the platform exists.** One binary, one `Cargo.toml`, modules added by the version that needs them (see `docs/architecture.md` §1).
 - **No CI beyond fmt, clippy and test until v0.1's gate is green.** The gate matrix grows with the version that needs it.
+- **HTTP MCP transport until T-v08-09.** v0.2 ships a hand-written stdio client; T-v08-09 replaces it with `rmcp` and adds HTTP (ADR 0004).
 - **No task for a type nobody uses yet.** If a task ships a type with no command and no test, it is in the wrong place.

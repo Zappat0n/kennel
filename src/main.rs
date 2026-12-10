@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use kennel::config::{self, Overrides};
 use kennel::llm::{ChatRequest, LlmClient, Message, ToolCall, Usage};
+use kennel::mcp;
 use kennel::registry::ToolRegistry;
 use kennel::tool::ToolError;
 use kennel::tools;
@@ -28,6 +29,7 @@ enum Command {
         prompt: String,
         overrides: Overrides,
         trace: bool,
+        mcp: Option<McpSpec>,
     },
     ToolSchema(String),
     ToolRun {
@@ -35,6 +37,17 @@ enum Command {
         args: String,
     },
     ToolsList,
+    McpList {
+        command: String,
+        name: Option<String>,
+    },
+}
+
+/// The MCP server one run is given. `name` defaults to the command's derived
+/// name, so `--name` is only needed when two servers would collide.
+struct McpSpec {
+    command: String,
+    name: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -52,10 +65,12 @@ fn main() -> ExitCode {
             prompt,
             overrides,
             trace,
-        } => ask(&prompt, overrides, trace),
+            mcp,
+        } => ask(&prompt, overrides, trace, mcp),
         Command::ToolSchema(name) => tool_schema(&name),
         Command::ToolRun { name, args } => tool_run(&name, &args),
         Command::ToolsList => tools_list(),
+        Command::McpList { command, name } => mcp_list(&command, name.as_deref()),
     }
 }
 
@@ -70,6 +85,7 @@ fn parse(args: impl Iterator<Item = String>) -> Command {
         Some("ask") => parse_ask(&args[1..]),
         Some("tool") => parse_tool(&args[1..]),
         Some("tools") => parse_tools(&args[1..]),
+        Some("mcp") => parse_mcp(&args[1..]),
         _ => Command::Usage,
     }
 }
@@ -110,10 +126,13 @@ fn parse_provider(args: &[String]) -> Command {
 /// as well as a quoted one. Flags may sit on either side of the words; the
 /// `--flag=value` form is deliberately absent, matching `config check`.
 /// `--trace` takes no value, so it may appear anywhere among the words.
+/// `--name` only makes sense with `--mcp`, so it alone is a usage error.
 fn parse_ask(args: &[String]) -> Command {
     let mut overrides = Overrides::default();
     let mut words: Vec<&str> = Vec::new();
     let mut trace = false;
+    let mut mcp_command: Option<String> = None;
+    let mut mcp_name: Option<String> = None;
     let mut rest = args.iter();
 
     while let Some(arg) = rest.next() {
@@ -125,6 +144,20 @@ fn parse_ask(args: &[String]) -> Command {
         let slot = match arg.as_str() {
             "--model" => &mut overrides.model,
             "--base-url" => &mut overrides.base_url,
+            "--mcp" => {
+                match rest.next() {
+                    Some(value) => mcp_command = Some(value.clone()),
+                    None => return Command::Usage,
+                }
+                continue;
+            }
+            "--name" => {
+                match rest.next() {
+                    Some(value) => mcp_name = Some(value.clone()),
+                    None => return Command::Usage,
+                }
+                continue;
+            }
             other if other.starts_with('-') => return Command::Usage,
             other => {
                 words.push(other);
@@ -144,10 +177,17 @@ fn parse_ask(args: &[String]) -> Command {
         return Command::Usage;
     }
 
+    let mcp = match (mcp_command, mcp_name) {
+        (Some(command), name) => Some(McpSpec { command, name }),
+        (None, None) => None,
+        (None, Some(_)) => return Command::Usage,
+    };
+
     Command::Ask {
         prompt,
         overrides,
         trace,
+        mcp,
     }
 }
 
@@ -173,6 +213,37 @@ fn parse_tools(args: &[String]) -> Command {
     match args {
         [subcommand] if subcommand == "list" => Command::ToolsList,
         _ => Command::Usage,
+    }
+}
+
+/// `mcp list --command "<cmd>" [--name <n>]`. `--command` is required and
+/// repeated flags overwrite, matching the rest of the parser.
+fn parse_mcp(args: &[String]) -> Command {
+    if args.first().map(String::as_str) != Some("list") {
+        return Command::Usage;
+    }
+
+    let mut command = None;
+    let mut name = None;
+    let mut rest = args[1..].iter();
+
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--command" => match rest.next() {
+                Some(value) => command = Some(value.clone()),
+                None => return Command::Usage,
+            },
+            "--name" => match rest.next() {
+                Some(value) => name = Some(value.clone()),
+                None => return Command::Usage,
+            },
+            _ => return Command::Usage,
+        }
+    }
+
+    match command {
+        Some(command) => Command::McpList { command, name },
+        None => Command::Usage,
     }
 }
 
@@ -228,6 +299,42 @@ fn tools_list() -> ExitCode {
     emit(io::stdout(), &lines.join("\n"), ExitCode::SUCCESS)
 }
 
+/// Connects to the server, registers every tool through the same registry the
+/// run uses, and prints one line per callable tool. Names are padded to the
+/// longest name plus two spaces so the descriptions line up; an empty server
+/// writes nothing at all, matching `tools list`.
+fn mcp_list(command: &str, name: Option<&str>) -> ExitCode {
+    let proxies = match mcp::connect_tools(command, name) {
+        Ok(proxies) => proxies,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    let mut registry = ToolRegistry::new();
+
+    for proxy in proxies {
+        if let Err(error) = registry.register(Box::new(proxy)) {
+            return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
+        }
+    }
+
+    let listed = registry.list();
+    let width = listed
+        .iter()
+        .map(|(name, _)| name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let lines: Vec<String> = listed
+        .iter()
+        .map(|(name, description)| format!("{name:<width$}  {description}"))
+        .collect();
+
+    if lines.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+
+    emit(io::stdout(), &lines.join("\n"), ExitCode::SUCCESS)
+}
+
 fn config_check(overrides: Overrides) -> ExitCode {
     match config::resolve(overrides) {
         Ok(config) => {
@@ -269,6 +376,28 @@ fn provider_check() -> ExitCode {
     emit(io::stdout(), &report, ExitCode::SUCCESS)
 }
 
+/// The run's tools: the built-in calculator, plus every tool an `--mcp` server
+/// exposes. A server that cannot be reached fails the run before the first
+/// provider call, with one error line and no partial registry.
+fn build_registry(server: Option<McpSpec>) -> Result<ToolRegistry, String> {
+    let mut registry = tools::registry();
+
+    let Some(spec) = server else {
+        return Ok(registry);
+    };
+
+    let proxies = mcp::connect_tools(&spec.command, spec.name.as_deref())
+        .map_err(|error| error.to_string())?;
+
+    for proxy in proxies {
+        registry
+            .register(Box::new(proxy))
+            .map_err(|error| error.to_string())?;
+    }
+
+    Ok(registry)
+}
+
 /// The bounded tool loop.
 ///
 /// One request carries the whole message list and the tool definitions. A
@@ -276,7 +405,7 @@ fn provider_check() -> ExitCode {
 /// executed, appended as an assistant turn plus one `tool` turn per call, and
 /// sent again. A failed call is an observation the model may recover from, so
 /// only a provider failure or the step cap ends the run early.
-fn ask(prompt: &str, overrides: Overrides, traced: bool) -> ExitCode {
+fn ask(prompt: &str, overrides: Overrides, traced: bool, mcp: Option<McpSpec>) -> ExitCode {
     let config = match config::resolve(overrides) {
         Ok(config) => config,
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(2)),
@@ -294,7 +423,14 @@ fn ask(prompt: &str, overrides: Overrides, traced: bool) -> ExitCode {
         }
     };
 
-    let registry = tools::registry();
+    let registry = match build_registry(mcp) {
+        Ok(registry) => registry,
+        Err(error) => {
+            trace_line(&mut trace, "run.finished", "status=failed");
+            return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
+        }
+    };
+
     let definitions = registry.definitions();
     let mut messages = vec![Message::user(prompt)];
     let mut usage = Usage::default();

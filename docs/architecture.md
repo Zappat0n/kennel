@@ -103,6 +103,7 @@ Everything is planned. Nothing is shipped.
 | Dashboard, run tree, screens | v0.8 | T-v08-06 |
 | Budgets and schedules | v0.8 | T-v08-07 |
 | Approvals inbox and expiry | v0.8 | T-v08-08 |
+| MCP client replaced by `rmcp` (stdio + HTTP) | v0.8 | T-v08-09 |
 | Spans and OTLP | v0.9 | T-v09-01 |
 | Metrics | v0.9 | T-v09-02 |
 | Datasets and cases | v0.9 | T-v09-03 |
