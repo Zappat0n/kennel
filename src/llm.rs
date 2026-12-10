@@ -14,8 +14,8 @@ use reqwest::blocking::Client;
 use reqwest::header::{
     AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
 };
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::config::Config;
 
@@ -35,20 +35,115 @@ fn session_id() -> &'static str {
     SESSION_ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
 }
 
+/// One `/chat/completions` request.
+///
+/// The model travels with the request rather than with the client so a caller
+/// can vary it per call. `tools` is omitted from the wire body when empty, so a
+/// request with no tools stays byte-identical to v0.1's.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChatRequest {
+    pub model: String,
+    pub messages: Vec<Message>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<Value>,
+}
+
+impl ChatRequest {
+    pub fn new(model: impl Into<String>, messages: Vec<Message>) -> Self {
+        ChatRequest {
+            model: model.into(),
+            messages,
+            tools: Vec::new(),
+        }
+    }
+}
+
+/// One wire message. Fields that are `None` are omitted, never sent as `null`:
+/// a user message has no `tool_calls`, and an assistant message that requested
+/// tools has no text of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Message {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl Message {
+    pub fn user(text: impl Into<String>) -> Self {
+        Message {
+            role: "user".to_owned(),
+            content: Some(text.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    /// The assistant turn that carried the calls. v0.2 keeps no assistant text
+    /// alongside them because the loop only ever appends the call-bearing turn.
+    pub fn assistant_with_calls(calls: Vec<ToolCall>) -> Self {
+        Message {
+            role: "assistant".to_owned(),
+            content: None,
+            tool_calls: Some(calls),
+            tool_call_id: None,
+        }
+    }
+
+    /// The result of one call, keyed to the id the assistant invented. A
+    /// provider rejects a `tool` message that does not answer a known id.
+    pub fn tool_result(id: impl Into<String>, content: impl Into<String>) -> Self {
+        Message {
+            role: "tool".to_owned(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: Some(id.into()),
+        }
+    }
+}
+
+/// A call the model asked for. `type` is always `"function"` today; the field is
+/// renamed rather than omitted because the wire requires it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type", default = "function_kind")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+fn function_kind() -> String {
+    "function".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    /// A JSON document as a string: the provider does not parse it, the caller does.
+    pub arguments: String,
+}
+
 pub struct LlmClient {
     client: Client,
     base_url: String,
-    model: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct LlmResponse {
+    /// Empty when the provider sent `null`, which is what a pure tool-call turn
+    /// does. Never `None`: callers should test emptiness, not shape.
     pub content: String,
     pub usage: Usage,
     /// The provider's `choices[0].finish_reason`. Absent is normal: an
     /// OpenAI-compatible server may omit it, so `None` is not an error and the
     /// trace renders it as `unknown`.
     pub finish_reason: Option<String>,
+    /// Empty when the model answered in text. A non-empty list means the model
+    /// wants a tool run before it will answer.
+    pub tool_calls: Vec<ToolCall>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -125,25 +220,22 @@ impl LlmClient {
         Ok(LlmClient {
             client,
             base_url: config.base_url.trim_end_matches('/').to_owned(),
-            model: config.model.clone(),
         })
     }
 
-    pub fn chat(&self, user: &str) -> Result<LlmResponse, ProviderError> {
+    /// Sends one complete request. The caller owns the message list, so the
+    /// client keeps no conversation state between calls.
+    pub fn chat(&self, request: &ChatRequest) -> Result<LlmResponse, ProviderError> {
         let url = format!("{}/chat/completions", self.base_url);
-        let body = json!({
-            "model": self.model,
-            "messages": [{"role": "user", "content": user}],
-        });
 
-        let response =
-            self.client
-                .post(&url)
-                .json(&body)
-                .send()
-                .map_err(|error| ProviderError::Network {
-                    message: error.to_string(),
-                })?;
+        let response = self
+            .client
+            .post(&url)
+            .json(request)
+            .send()
+            .map_err(|error| ProviderError::Network {
+                message: error.to_string(),
+            })?;
 
         let status = response.status().as_u16();
         let body = response.text().map_err(|error| ProviderError::Network {
@@ -168,14 +260,19 @@ struct ChatCompletion {
 
 #[derive(Deserialize)]
 struct Choice {
-    message: Message,
+    message: WireMessage,
     #[serde(default)]
     finish_reason: Option<String>,
 }
 
+/// The response half of a message: `content` is `null` on a tool-call turn, and
+/// `tool_calls` is absent on a text answer. Both default, so either shape parses.
 #[derive(Deserialize)]
-struct Message {
-    content: String,
+struct WireMessage {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ToolCall>,
 }
 
 /// `usage` carries extra keys on the gateway (`cost`,
@@ -203,13 +300,19 @@ fn parse_success(body: &str) -> Result<LlmResponse, ProviderError> {
             message: "the response contains no choices".to_owned(),
         })?;
 
+    let WireMessage {
+        content,
+        tool_calls,
+    } = choice.message;
+
     Ok(LlmResponse {
-        content: choice.message.content,
+        content: content.unwrap_or_default(),
         usage: Usage {
             prompt_tokens: parsed.usage.prompt_tokens,
             completion_tokens: parsed.usage.completion_tokens,
         },
         finish_reason: choice.finish_reason,
+        tool_calls,
     })
 }
 
