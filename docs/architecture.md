@@ -235,7 +235,7 @@ Before v0.8 the invariant is trivially true: the CLI holds the event log in memo
 
 ## 9. Build and layout notes
 
-- **One `Cargo.toml` at the repository root, one binary target.** `Cargo.lock` is committed because the product is an application. There is no Cargo workspace and no second crate until v0.8.
+- **One `Cargo.toml` at the repository root: one binary target plus a library target for the integration tests.** `src/lib.rs` exposes the same modules the binary uses, so `tests/` can call `LlmClient` directly instead of only driving the CLI. `Cargo.lock` is committed because the product is an application. There is no Cargo workspace and no second crate until v0.8.
 - **CI has existed since T-v01-01.** `.github/workflows/ci.yml` runs exactly three jobs — fmt, clippy (`-D warnings`), test — on every push to `main` and every pull request. Each later version adds a job only when its gate needs one.
 - **The app must run from one binary.** `target/release/kennel --version` works on a machine with no config directory, no database and no service running. Optional state lives under a documented directory (`kennel state dir` prints it) and is created on demand.
 - **The platform's cwd constraint applies only from v0.8.** Loco resolves `config/` and `assets/` relative to the process working directory, so the platform must be started from its own directory. Until v0.8 there is no `config/` and no `assets/`.

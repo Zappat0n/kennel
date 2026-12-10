@@ -51,9 +51,8 @@ pub struct Overrides {
 pub struct Config {
     pub base_url: String,
     pub model: String,
-    /// Read by the provider client at T-v01-03. Nothing in the binary consumes
-    /// it yet, and it must never reach a rendered value.
-    #[allow(dead_code)]
+    /// Read by the provider client, which puts it in the `Authorization`
+    /// header. It must never reach a rendered value.
     pub api_key: String,
     pub api_key_source: Source,
 }
