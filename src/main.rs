@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use kennel::config::{self, Overrides};
+use kennel::context::{Event, ExecutionContext};
 use kennel::llm::{ChatRequest, LlmClient, Message, ToolCall, Usage};
 use kennel::mcp;
 use kennel::registry::ToolRegistry;
@@ -41,6 +42,7 @@ enum Command {
         command: String,
         name: Option<String>,
     },
+    ContextShow(String),
 }
 
 /// The MCP server one run is given. `name` defaults to the command's derived
@@ -71,6 +73,7 @@ fn main() -> ExitCode {
         Command::ToolRun { name, args } => tool_run(&name, &args),
         Command::ToolsList => tools_list(),
         Command::McpList { command, name } => mcp_list(&command, name.as_deref()),
+        Command::ContextShow(path) => context_show(&path),
     }
 }
 
@@ -86,6 +89,7 @@ fn parse(args: impl Iterator<Item = String>) -> Command {
         Some("tool") => parse_tool(&args[1..]),
         Some("tools") => parse_tools(&args[1..]),
         Some("mcp") => parse_mcp(&args[1..]),
+        Some("context") => parse_context(&args[1..]),
         _ => Command::Usage,
     }
 }
@@ -247,6 +251,16 @@ fn parse_mcp(args: &[String]) -> Command {
     }
 }
 
+/// `context show <events.json>` is the whole supported shape: a missing path or
+/// an extra word is a usage error. The command reads a recorded log only, so it
+/// makes no provider call and loads no config.
+fn parse_context(args: &[String]) -> Command {
+    match args {
+        [subcommand, path] if subcommand == "show" => Command::ContextShow(path.clone()),
+        _ => Command::Usage,
+    }
+}
+
 fn tool_schema(name: &str) -> ExitCode {
     let registry = tools::registry();
 
@@ -337,6 +351,44 @@ fn mcp_list(command: &str, name: Option<&str>) -> ExitCode {
     if lines.is_empty() {
         return ExitCode::SUCCESS;
     }
+
+    emit(io::stdout(), &lines.join("\n"), ExitCode::SUCCESS)
+}
+
+/// Reads a recorded log, folds it, and prints the summary plus one line per
+/// content item. A read, parse or fold failure exits 1 with one `error:` line;
+/// the command never touches the provider or the config, so it runs without a
+/// key.
+fn context_show(path: &str) -> ExitCode {
+    let source = match std::fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) => {
+            return emit(
+                io::stderr(),
+                &format!("error: cannot read {path}: {error}"),
+                ExitCode::from(1),
+            );
+        }
+    };
+
+    let events: Vec<Event> = match serde_json::from_str(&source) {
+        Ok(events) => events,
+        Err(error) => {
+            return emit(
+                io::stderr(),
+                &format!("error: invalid event log: {error}"),
+                ExitCode::from(1),
+            );
+        }
+    };
+
+    let context = match ExecutionContext::from_events(events) {
+        Ok(context) => context,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    let mut lines = vec![context.summary()];
+    lines.extend(context.events().iter().flat_map(Event::lines));
 
     emit(io::stdout(), &lines.join("\n"), ExitCode::SUCCESS)
 }

@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 dotenvy = "0.15"
 libc = "0.2"

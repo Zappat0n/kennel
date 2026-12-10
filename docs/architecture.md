@@ -145,54 +145,57 @@ Statuses: `queued`, `running`, `waiting_approval`, `succeeded`, `failed`, `cance
 
 A run parked in `waiting_approval` has **no cancel path**: FR-205 scopes cancellation to `queued` and `running`, and no worker exists to observe a flag while parked. It is resolved by approve, deny, or expiry (T-v08-08), each of which re-enqueues it as `queued` — where it can then be cancelled.
 
+The event names used in this table (`approval.requested`, `run.finished`) are the v0.8 store's planned names. The content variant for each is defined by the task that adds it in `docs/tasks.md`; §4 lists only what v0.3 ships.
+
 ## 4. Event schema
 
-**Built at:** the types at v0.3 (T-v03-01), persistence at v0.8 (T-v08-04). The v0.1 `--trace` lines are log lines with the same names, not events; they exist to make the first call observable before the typed event exists at v0.3 (T-v03-01).
+**Built at:** the types and the in-memory fold at v0.3 (T-v03-01); persistence in the store at v0.8 (T-v08-04). The v0.1 `--trace` lines are log lines, not events; they exist to make the first call observable before the typed event exists at v0.3.
 
 | Field | Type | Rule |
 |---|---|---|
-| `id` | UUIDv7 | time-ordered primary key |
-| `run_id` | UUIDv7 | FK to `runs`, cascade on delete |
-| `seq` | integer | per-run, starts at 1, no gaps; allocated inside the same transaction as the append as `MAX(seq) + 1`; `UNIQUE (run_id, seq)` is the guard, not the allocator |
-| `author` | enum | `system` \| `agent` \| `tool` \| `user` |
-| `kind` | text | one of the twelve values below |
-| `payload` | JSON text | shape keyed by `kind`; no secrets (FR-305) |
-| `created_at` | timestamp | server clock at append |
+| `id` | opaque string | `append` mints a UUIDv4. The fold accepts any string and never orders by it; identity is the pair `(run_id, seq)`. |
+| `run_id` | opaque string | the run's identity; every event in one log carries the same value, and the fold rejects a log that mixes two. The store makes it a foreign key at v0.8 (T-v08-04). |
+| `seq` | integer | per-run, starts at 1, gapless. The in-memory `append` allocates `events.len() + 1`; the store's `UNIQUE (run_id, seq)` guard and `MAX(seq) + 1` allocation are v0.8 concerns (T-v08-04), not the v0.3 allocator. |
+| `author` | enum | `user` \| `agent`, serialized lowercase. The user's input is `user`; everything the agent records — its response and the tool results — is `agent`. |
+| `at` | timestamp | UTC, RFC 3339 on the wire; the clock at append. |
+| `content` | `[ContentItem]` | a list of one or more tagged items, below; never a secret (FR-305). |
 
-Append-only: no `UPDATE`, no `DELETE` except the retention archive (T-v10-01). `runs.tokens_in/tokens_out` are a cached projection of `provider.response` usage, and `runs.cost_usd` is that usage priced with the version's price table (FR-1502); `events` remains the truth.
+`content` is the whole payload: there is no separate `kind` column and no free-form JSON body. An event carries a list because one agent turn can produce text and tool calls together; the tool results are a second `agent` event in the same step.
 
-| Kind | Purpose | Payload keys | Version |
+| Variant | Shape | Purpose | Version |
 |---|---|---|---|
-| `run.started` | the run was admitted and claimed | `agent_id`, `agent_version_id`, `trigger`, `input` | v0.3 |
-| `step.started` | one loop iteration begins | `step`, `tokens_estimated` | v0.3 |
-| `provider.request` | an outbound model call, without the key | `model`, `message_count`, `tool_names`, `tokens_estimated`, `stream` | v0.3 |
-| `provider.response` | the model's reply | `content`, `tool_calls`, `usage{prompt,completion}`, `finish_reason` | v0.3 |
-| `provider.delta` | one streamed fragment of a reply (FR-301, FR-1303) | `index`, `delta`, `final` | v0.8 |
-| `provider.retry` | a 429/5xx/network attempt will be retried (FR-207) | `attempt`, `status`, `error_class`, `delay_ms` | v0.3 |
-| `tool.call` | the model requested a tool | `tool_call_id`, `tool`, `args` | v0.3 |
-| `tool.result` | the tool outcome, success or error-as-observation | `tool_call_id`, `tool`, `ok`, `output`, `error`, `duration_ms` | v0.3 |
-| `approval.requested` | a gated call is parked (FR-602) | `approval_id`, `tool_call_id`, `tool`, `args`, `expires_at` | v0.8 |
-| `approval.decided` | the decision is recorded, once (FR-605) | `approval_id`, `decision` (`approved` \| `denied` \| `expired`), `decided_by`, `note` | v0.8 |
-| `cancel.requested` | the operator asked to stop (FR-205) | `requested_by`, `reason` | v0.8 |
-| `run.finished` | terminal status and totals | `status`, `tokens_in`, `tokens_out`, `cost_usd`, `steps`, `error` | v0.3 |
+| `Message` | `{ "type": "message", "role", "content" }` | a turn from `system`, `user` or `assistant` (role serialized lowercase) | v0.3 |
+| `ToolCall` | `{ "type": "tool_call", "tool_call_id", "name", "arguments" }` | the agent requested a tool; `arguments` is JSON | v0.3 |
+| `ToolResult` | `{ "type": "tool_result", "tool_call_id", "name", "status", "content" }` | the tool's outcome: `status` is `success` \| `error`, `content` is a list of output strings | v0.3 |
 
-The loop's vocabulary is frozen at v0.3 apart from the four platform additions at v0.8.
+`ToolResult::content` holds strings rather than nested `ContentItem`s: a tool returns text, and allowing nesting would let one result grow the log without bound.
+
+No variant is introduced between v0.3 and v0.5. Anything after that is owned by the task that adds it in `docs/tasks.md`; this section does not pre-list it. Persisting these rows in the store begins at v0.8 (T-v08-04).
+
+One step appends the agent's response event and, when it requested tools, a second agent-authored event carrying the results. A response is therefore not its own variant: it is an agent-authored event with a `Message` and its `ToolCall`s. The request itself is derived from the log, not stored (T-v05-01, principle 3); the step and the final result are derived too (see §5).
 
 Rules:
 
-- **No new kinds for capabilities that are ordinary work.** Plan/reflect (FR-801/802), memory recall (FR-505), skills (FR-406), knowledge search (FR-704) and agent-as-tool with child runs (FR-1002) emit `tool.call`/`tool.result`; children are linked by `runs.parent_run_id`, not by an event kind.
+- **Append-only.** In memory there is no update, no removal and no mutable accessor: `ExecutionContext::events` hands out `&[Event]`. In the store there is no `UPDATE`, no `DELETE` except the retention archive (T-v10-01).
+- **No content ever carries a secret** (FR-305): no API key, no authorization header, no decrypted provider credential. The redaction layer (T-v01-02) is the backstop, not the design.
 - **Heartbeats are not events.** They write `runs.heartbeat_at` (FR-209). An idle run must not grow the log.
-- **Readers ignore unknown `kind` values.** A v0.9 UI reading a v0.5 log, or the reverse, degrades to "unknown event" rather than failing.
-- **No payload ever carries a secret** (FR-305): no API key, no authorization header, no decrypted provider credential. The redaction layer (T-v01-02) is the backstop, not the design.
-- **Terminal status lives in `run.finished`.** There is no `run.succeeded` / `run.failed` kind; the payload's `status` is one of `succeeded`, `failed`, `cancelled`, `budget_exceeded`, `timed_out`, `max_steps` (FR-203).
+- **The `ContentItem` enum is closed at v0.3.** An unknown `type` is a parse error, not an "unknown event" row. Forward compatibility is a v0.8 store decision (T-v08-04); nothing at v0.3 promises that a future reader can read today's rows, or the reverse.
+- **Terminal status is run state, not v0.3 content.** The status vocabulary is `succeeded`, `failed`, `cancelled`, `budget_exceeded`, `timed_out`, `max_steps` (FR-203); there is no `run.succeeded` / `run.failed` content variant. At v0.3 the outcome is the CLI's printed result and exit code, and the store records the terminal status at v0.8 (T-v08-04).
+- **No new variants for capabilities that are ordinary work.** Plan/reflect (FR-801/802), memory recall (FR-505), skills (FR-406), knowledge search (FR-704) and agent-as-tool with child runs (FR-1002) are expressed with `ToolCall`/`ToolResult`; children are linked by `runs.parent_run_id`, not by a variant.
 
 ## 5. Reconstruction
 
 **Built at:** v0.3 in memory (T-v03-01); v0.8 from the store (T-v08-04/T-v08-05).
 
-A run is the fold, in `seq` order, of its events into an `ExecutionContext` — messages, tool calls/results, step counter, plan and other state maps, spend, and current status. This fold is the only source of truth for resume (FR-202); there is no serializer for the context and no side table it depends on.
+A run is the fold, in `seq` order, of its events into an `ExecutionContext` (FR-202). `from_events` validates that every event carries the same `run_id` and that `seq` runs `1..=N` with no gap and no repeat; a typed error names the offending `seq`. It then derives:
 
-A resumed run (after approval, cancel-check, or crash recovery) continues the same log: the next append takes `MAX(seq) + 1`. It never starts a new sequence and never re-emits events it already has. The provider request is rebuilt from the folded context by the context builder (T-v05-01), which is a pure function — what was sent is derivable, not stored (principle 3).
+- `current_step` — the number of agent-authored events whose content holds no `ToolResult`. One step appends the response event and, when the agent requested tools, a second agent-authored event with the results, so counting agent events would double-count; counting only the events without a `ToolResult` is the step. It is computed from the log on every read and is not stored, so a live context and a fold of its own log cannot disagree.
+- `final_result` — the assistant `Message` of the last event whose content holds neither a `ToolCall` nor a `ToolResult`. An event carrying text *and* a call is a working turn, never the answer.
+- `state` — empty at v0.3. The plan and other state maps arrive with the tasks that own them (T-v06-01, T-v06-02); spend arrives with T-v05-02.
+
+This fold is the only source of truth for resume; there is no serializer for the context and no side table it depends on. The provider request is rebuilt from the folded context by the context builder (T-v05-01), which is a pure function — what was sent is derivable, not stored (principle 3).
+
+A resumed run (after approval, cancel-check, or crash recovery) continues the same log: the next append takes `MAX(seq) + 1`. That allocation and its `UNIQUE (run_id, seq)` guard are the v0.8 store's behaviour (T-v08-04); the in-memory `append` uses `events.len() + 1`, which is the same rule for a log that starts at 1. A resume never starts a new sequence and never re-emits events it already has.
 
 ## 6. Streaming model
 
