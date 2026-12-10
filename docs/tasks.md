@@ -1,0 +1,1038 @@
+# Kennel — Task Plan
+
+- **Status:** nothing is implemented. The previous tree — domain types, event schema, tool registry, the crate layout — was deleted on 2026-12-10 because it shipped before anything could run.
+- **Order:** the order is the project's own. Each version is runnable on its own and depends only on the versions before it; no type, module or abstraction exists before the version that uses it. `docs/prd.md` §8 is the authority on order.
+- **What this file is:** the work breakdown. `docs/prd.md` is *what* and *why*; `docs/architecture.md` is *how*; `docs/adr/` records decisions; this file is *what to build next, in what order, and how to prove it*.
+
+---
+
+## Rules
+
+1. **Incremental order. No module before the version that uses it.** The version that introduces a concept owns it. If a task needs a type an earlier version has not introduced, the task is in the wrong version.
+2. **Every task has a `Proof` and a `Mock`.** `Proof` is a runnable command with an observable result. `Mock` is a deterministic test that runs in CI, with no network and no API key. Neither may be "the build passes".
+3. **A version ships only when its gate runs from a clean checkout**, using only documented steps. If the gate command does not run, the version is not tagged.
+4. **One task = one PR.** A task that cannot be reviewed and proven on its own is split.
+5. **No platform work before v0.8.** No platform database, HTTP server, dashboard, auth, budget, approval inbox or scheduler exists in v0.1–v0.7. Before v0.8 everything is a CLI binary. The single exception is a local SQLite file from v0.4 that holds the corpus, session and memory *state of the CLI*; it is not the platform store and carries no runs, agents or users. The platform store begins at v0.8.
+
+## Verification levels
+
+| Level | What it is | When it applies | Cost |
+|---|---|---|---|
+| **(a) Mock** | A deterministic test in `cargo test`. Recorded HTTP fixtures, a scripted provider, a fixture corpus. No network, no key. | Every task, always. It is what CI runs on every PR. | free |
+| **(b) Proof** | The real binary against a real OpenAI-compatible provider, with the observed output pasted into the PR description. | Every task whose behavior involves a provider, a tool, or a model decision — which is most of them. | one API key, a few cents |
+| **(c) Gate** | The version's own command, run from a clean checkout with only documented steps, immediately before tagging. | Once per version. | one configured key |
+
+- **(b) needs a configured key and must never be committed.** `KENNEL_API_KEY` comes from the environment; `.env` is gitignored; `.env.example` carries names only. Traces, events, fixtures and PR text are redacted (T-v01-02 proves it). A proof that would print a key is a failed proof.
+- **A task with no `Mock` is not mergeable**, even if its proof passed by hand. A proof cannot run in CI, so it proves the task once; the mock keeps it true.
+- **A task with no `Proof` is not done**, even if the mock passes. The mock proves the code does what the test says; the proof shows the product does what the task says.
+- The blocks below show the command and the output that must appear. None of it has been run — nothing is implemented yet.
+
+## Global definition of done
+
+Every task, in addition to its own `Done` line:
+
+- [ ] `cargo fmt --check` clean.
+- [ ] `cargo clippy --all-targets -- -D warnings` clean.
+- [ ] `cargo test` green, including the task's new mock test.
+- [ ] The task's `Proof` output pasted into the PR description.
+- [ ] No secret in any output, fixture, log, trace or PR text.
+- [ ] `docs/` updated in the same PR — a changed command, flag, file or shape is a changed doc.
+
+## Task IDs
+
+IDs are `T-v<NN>-<TT>`: version, then a two-digit task number inside that version.
+
+- `T-v01-01` is the first task of v0.1; `T-v10-04` is the last task of v1.0.
+- The old `T-###` and `S-##` IDs are retired together with the deleted code. They are not reused and no doc points at them.
+
+## Version map
+
+The same table appears in `docs/prd.md` §8. Edit both together.
+
+| Version | Ships | Gate |
+|---|---|---|
+| v0.1 | binary `kennel`, config/secrets, one OpenAI-compatible chat call, `kennel ask "<prompt>"` printing the answer and token usage | `kennel ask "What is 2 + 2?"` prints `4` and a `tokens: prompt=… completion=…` line |
+| v0.2 | tool definition + JSON schema, built-in tools, tool-call round trip, MCP client | `kennel ask "What is 1234 * 5678? Use the calculator."` prints the `calculator` call, `7006652`, then the answer |
+| v0.3 | `ExecutionContext`, event log, ReAct loop, CLI trace, max-steps and error-as-observation | `kennel ask "<multi-step question>" --trace` prints at least three ordered steps and one final answer |
+| v0.4 | RAG: ingest, chunk, embed, cosine + FTS fallback, citations | `kennel ask "<question from the corpus>" --corpus fixtures/corpus` prints an answer citing `file#chunk` |
+| v0.5 | sessions, context strategies, long-term memory | `kennel ask --session demo "What is my name?"` prints the name after a fresh process |
+| v0.6 | plan and reflect tools | `kennel ask "<task>" --plan --reflect --trace` prints the plan and a recovered failure |
+| v0.7 | sandbox, workspace, skills | `kennel sandbox run fixtures/wordcount.wasm --input '{"text":"a b c"}'` prints the result and `fuel_used=…` |
+| v0.8 | multi-agent workflows + **platform begins**: persistence, run/event store, dashboard, auth, budgets, approvals, schedules | `kennel runs tree <parent-id>` prints the parent run and its three children |
+| v0.9 | datasets, rubrics, LLM judge, regression gate | `kennel eval gate --dataset smoke --version 3 --min-score 0.8` exits 1 and names the failing case |
+| v1.0 | retention, container, backup, soak, hardening | `kennel soak --hours 24` prints `soak ok` with peak RSS inside the budget; `kennel backup restore --verify` prints `checksum ok` |
+
+**FTS note.** v0.4's keyword fallback is an inverted index with the same query contract; the SQLite FTS5 form lands at v0.8 with the platform store (ADR 0003). The capability is in v0.4, the engine is in v0.8.
+
+---
+
+## v0.1 — First call
+
+The first runnable artifact is an API call. This version builds the smallest thing that can be tested: a binary, a key, one request, one answer, one usage line. No tools, no loop, no trace types, no storage.
+
+**Gate:** `kennel ask "What is 2 + 2?"` prints `4` and a `tokens:` line.
+
+| ID | Task | Size | Deps |
+|---|---|---|---|
+| T-v01-01 | Binary skeleton and CI | S | — |
+| T-v01-02 | Config and secret loading | S | T-v01-01 |
+| T-v01-03 | One provider call with a recorded mock | M | T-v01-02 |
+| T-v01-04 | `kennel ask` with usage in the output | S | T-v01-03 |
+| T-v01-05 | The run's first trace line | S | T-v01-04 |
+
+### T-v01-01 — Binary skeleton and CI
+
+- **Reqs:** §6.5
+- **Do:** `cargo new --bin kennel`; `--version` and `--help`; `rust-toolchain.toml`; `.github/workflows/ci.yml` running fmt, clippy (`-D warnings`) and test on every PR. No dependencies on a web framework, an ORM or a database.
+- **Proof:**
+  ```
+  $ cargo run -q -- --version
+  kennel 0.1.0
+  $ cargo run -q -- --help
+  Usage: kennel [OPTIONS]
+  ```
+- **Mock:** `tests/cli.rs` asserts `--version` exits 0 and stdout starts with `kennel `, and that `--help` exits 0 and mentions `Usage`.
+- **Done:** both commands print the lines above on a fresh clone; CI runs the three gates on the PR; nothing else exists yet.
+
+### T-v01-02 — Config and secret loading
+
+- **Reqs:** FR-303, FR-305, §6.4
+- **Do:** precedence flag > environment > `kennel.toml`; `KENNEL_API_KEY`, `KENNEL_BASE_URL` (default `https://api.openai.com/v1`), `KENNEL_MODEL`; `kennel config check` prints the resolved values with the key redacted; a missing key exits 2 before any network call; `.env` is gitignored and `.env.example` holds names only.
+- **Proof:**
+  ```
+  $ kennel config check
+  base_url  https://api.openai.com/v1
+  model     gpt-4.1-mini
+  api_key   set (redacted)
+  source    KENNEL_API_KEY
+  $ env -u KENNEL_API_KEY kennel config check; echo "exit=$?"
+  error: KENNEL_API_KEY is not set
+  exit=2
+  ```
+- **Mock:** a precedence table test; a redaction test that runs the binary at `RUST_LOG=trace` and asserts the literal key never appears in stdout or stderr.
+- **Done:** both outputs as above; the redaction test passes with a key that would otherwise be printed; no network call is made when the key is missing.
+
+### T-v01-03 — One provider call with a recorded mock
+
+- **Reqs:** FR-301, FR-302, FR-304
+- **Do:** a `LlmClient` with one `chat` method; request `{model, messages}`; parse `choices[0].message.content` and `usage`; classify auth, rate-limit, context-length, malformed and network errors into distinct messages; `kennel provider check` sends one short prompt. Non-streaming only: FR-301's streaming clause has no consumer until the live trace at v0.8 (T-v08-05).
+- **Proof:**
+  ```
+  $ kennel provider check
+  model=gpt-4.1-mini status=ok prompt_tokens=14 completion_tokens=1 latency_ms=812
+  ```
+- **Mock:** a stub HTTP server replaying `tests/fixtures/openai/chat_basic.json`; asserts the outgoing body has one user message; four error fixtures (401, 429, 400 context length, malformed JSON) map to four distinct messages.
+- **Done:** the real call prints the line above; each error fixture produces its own message and exit code; no retry logic yet.
+
+### T-v01-04 — `kennel ask` with usage in the output
+
+- **Reqs:** FR-301, FR-302
+- **Do:** `kennel ask "<prompt>"`, with `--model` and `--base-url` overrides; prints the answer, then a usage line; exit 0 on success, 1 on a provider error with the classified message on stderr and no backtrace.
+- **Proof:**
+  ```
+  $ kennel ask "What is the capital of France?"
+  Paris.
+  tokens: prompt=18 completion=2 total=20
+  ```
+- **Mock:** the stub server; asserts stdout is the answer plus one `tokens:` line and the request carried `role: user`; a 401 fixture asserts exit 1 and that stdout has no answer.
+- **Done:** the real prompt answers as above; the usage numbers equal the provider's; a provider failure prints one line and exits 1.
+
+### T-v01-05 — The run's first trace line
+
+- **Reqs:** FR-202 (seed), FR-302, §6.4
+- **Do:** `--trace` prints one numbered line per phase: `run.started`, `provider.request`, `provider.response`, `run.finished`; the sequence is contiguous; secrets are redacted; the trace goes to stderr so stdout stays answer-only. These are log lines, not typed events; the typed event log arrives at T-v03-01.
+- **Proof:**
+  ```
+  $ kennel ask "What is 2 + 2?" --trace
+  [trace] 1 run.started input="What is 2 + 2?"
+  [trace] 2 provider.request model=gpt-4.1-mini messages=1
+  [trace] 3 provider.response tokens=18/2 finish=stop
+  [trace] 4 run.finished status=ok
+  4
+  tokens: prompt=18 completion=2 total=20
+  ```
+- **Mock:** a golden file comparison with timestamps masked; asserts the four line kinds appear in order with `seq` 1–4, and that a key in the environment never appears in the trace.
+- **Done:** four ordered lines as above; golden file committed under `tests/fixtures/trace/`; stdout still parses as answer + usage with `--trace` on.
+
+---
+
+## v0.2 — Tools
+
+The next step is action. This version lets the model ask for a tool, runs the tool, and returns its result. The loop here is deliberately the simplest one that can close the round trip; the formal `Agent` arrives in v0.3.
+
+**Gate:** `kennel ask "What is 1234 * 5678? Use the calculator."` prints the `calculator` call, `7006652` and the answer.
+
+| ID | Task | Size | Deps |
+|---|---|---|---|
+| T-v02-01 | Tool definition, schema and the calculator | M | T-v01-04 |
+| T-v02-02 | Registry, allowlist and dispatch | S | T-v02-01 |
+| T-v02-03 | Tool-call round trip in `kennel ask` | M | T-v02-02 |
+| T-v02-04 | MCP client and namespaced tools | M | T-v02-02 |
+| T-v02-05 | Network and time tools | M | T-v02-02 |
+
+### T-v02-01 — Tool definition, schema and the calculator
+
+- **Reqs:** FR-401, FR-402, FR-405
+- **Do:** a `ToolDefinition` in the OpenAI wire shape `{"type":"function","function":{…}}`; argument structs derive their schema from Rust types; a `calculator` tool with a small expression parser (no `eval`, no shell); `kennel tool schema calculator` prints the definition and `kennel tool run calculator --args '<json>'` executes it.
+- **Proof:**
+  ```
+  $ kennel tool schema calculator
+  {"type":"function","function":{"name":"calculator","description":"Evaluate an arithmetic expression","parameters":{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}}}
+  $ kennel tool run calculator --args '{"expression":"1234*5678"}'
+  7006652
+  $ kennel tool run calculator --args '{"expression":"1/0"}'; echo "exit=$?"
+  error: division by zero
+  exit=1
+  ```
+- **Mock:** a schema snapshot test; a table of expressions including precedence and unicode digits; malformed arguments and a division by zero assert typed errors; a catch-unwind test asserts no panic.
+- **Done:** the schema is derived from Rust, never hand-written; both commands as above; no panic path.
+
+### T-v02-02 — Registry, allowlist and dispatch
+
+- **Reqs:** FR-401, FR-404
+- **Do:** a registry that looks tools up by name, rejects duplicate and empty names, and only exposes the tools an agent was given; an unknown or non-allowlisted name returns a typed error; `kennel tools list` prints the registry.
+- **Proof:**
+  ```
+  $ kennel tools list
+  calculator  Evaluate an arithmetic expression
+  $ kennel tool run unknown --args '{}'; echo "exit=$?"
+  error: tool 'unknown' is not registered (available: calculator)
+  exit=1
+  ```
+- **Mock:** registry construction rejects duplicate and empty names; lookup of an unknown name is a typed error; a tool outside the passed allowlist is not resolvable even when it is registered globally.
+- **Done:** both commands as above; one lookup path; nothing callable that the agent was not given.
+
+### T-v02-03 — Tool-call round trip in `kennel ask`
+
+- **Reqs:** FR-201 (first loop), FR-204
+- **Do:** send tool definitions with the request; when the response carries a tool call, execute it, append a `tool` message keyed by `tool_call_id`, and call again; stop on a text answer; print the call and its result on stderr as `[tool]`.
+- **Proof:**
+  ```
+  $ kennel ask "What is 1234 * 5678? Use the calculator."
+  [tool] calculator {"expression":"1234*5678"} -> 7006652
+  7006652
+  tokens: prompt=214 completion=31 total=245
+  ```
+- **Mock:** a scripted stub returns a tool call then an answer; asserts the second request contains the tool result keyed to the same id; a failing tool asserts the model receives the error string in the next request.
+- **Done:** model asks, tool runs, result returns, model answers; the failure path is visible in the request.
+
+### T-v02-04 — MCP client and namespaced tools
+
+- **Reqs:** FR-403
+- **Do:** an MCP client over stdio; tools listed at connect time and exposed as `mcp:<server>:<tool>`; the server's `inputSchema` passed through unmodified; per-call timeout; child process reaped; `kennel mcp list --command "<cmd>"` and `kennel ask --mcp "<cmd>"`.
+- **Proof:**
+  ```
+  $ kennel mcp list --command "npx -y @modelcontextprotocol/server-everything"
+  mcp:everything:echo   Echo the input
+  mcp:everything:add    Add two numbers
+  $ kennel ask --mcp "npx -y @modelcontextprotocol/server-everything" "Add 2 and 3 with the add tool."
+  5
+  ```
+- **Mock:** an in-repo stdio stub server exposes two tools; asserts listing, namespacing, a successful call, and that a dead command yields `tool error: server exited`; a test asserts the child is reaped.
+- **Done:** list and call as above; namespacing holds; a dead server is a tool error, not a crash; no zombie process.
+
+### T-v02-05 — Network and time tools
+
+- **Reqs:** FR-402
+- **Do:** `http_fetch` with an https-only scheme allowlist, private/link-local/metadata address blocking, a redirect cap, a response-size cap and a timeout; `current_time` with an explicit IANA zone; both registered; every failure is a tool result.
+- **Proof:**
+  ```
+  $ kennel tool run http_fetch --args '{"url":"https://example.com"}'
+  200 text/html 528 bytes
+  $ kennel tool run http_fetch --args '{"url":"http://169.254.169.254/latest/meta-data"}'
+  error: blocked address 169.254.169.254 (link-local)
+  ```
+- **Mock:** a table of blocked destinations (10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, `::1`, the metadata hostname), a redirect to a private address, an oversized body and a timeout; the stub asserts no request was made to a blocked address; `current_time` renders a fixed clock in two zones.
+- **Done:** both commands as above; every blocked case is a typed error before the socket; no panic.
+
+---
+
+## v0.3 — The ReAct agent
+
+This version builds the loop's four components in dependency order: `ExecutionContext`, the tool abstraction, the LLM communication layer, then the `Agent`. The v0.2 loop is replaced, not extended sideways.
+
+**Gate:** `kennel ask "<multi-step question>" --trace` prints at least three ordered steps and one final answer.
+
+| ID | Task | Size | Deps |
+|---|---|---|---|
+| T-v03-01 | `ExecutionContext`, content items and the event log | M | T-v02-03 |
+| T-v03-02 | One `Tool` trait for local and MCP tools | M | T-v03-01 |
+| T-v03-03 | LLM communication layer (`LlmRequest`/`LlmResponse`) | M | T-v03-01 |
+| T-v03-04 | `Agent` with `run`/`step`/`think`/`act` | L | T-v03-02, T-v03-03 |
+| T-v03-05 | Trace, max steps, error-as-observation | M | T-v03-04 |
+| T-v03-06 | Structured output through `final_answer` | M | T-v03-04 |
+| T-v03-07 | Multi-step golden run | M | T-v03-05 |
+
+### T-v03-01 — `ExecutionContext`, content items and the event log
+
+- **Reqs:** FR-201, FR-202
+- **Do:** `Message`, `ToolCall`, `ToolResult` content items; `Event { id, run_id, seq, author, at, content }`; `ExecutionContext { events, current_step, state, final_result }`; append assigns a contiguous `seq`; a recorded log can be folded back into a context; `kennel context show <events.json>` prints the fold.
+- **Proof:**
+  ```
+  $ kennel context show tests/fixtures/multi_step.events.json
+  run=01J9Z6K3 events=7 step=3 final="49"
+  1 user      message
+  2 agent     tool_call calculator {"expression":"6*7"}
+  ...
+  ```
+- **Mock:** serde round trip for each content item; a fold test asserting step count, state and final result; append test asserting `seq` 1..N with no gaps.
+- **Done:** the fixture folds as shown; `seq` contiguous; an appended event cannot be mutated afterwards.
+
+### T-v03-02 — One `Tool` trait for local and MCP tools
+
+- **Reqs:** FR-401
+- **Do:** one `Tool` trait whose execute receives the execution context; local tools and MCP tools both implement it; one registry and one lookup path; the agent does not know which kind a tool is.
+- **Proof:**
+  ```
+  $ kennel tool run calculator --args '{"expression":"2+2"}'
+  4
+  $ kennel tool run "mcp:everything:add" --args '{"a":2,"b":3}'
+  5
+  ```
+- **Mock:** a test tool asserts it receives the run id and a seeded state key; the MCP adapter passes the same context; a test asserts both resolve through the same registry call.
+- **Done:** both commands use one path; context reaches tools; no second dispatch mechanism exists.
+
+### T-v03-03 — LLM communication layer
+
+- **Reqs:** FR-301, FR-302, FR-304
+- **Do:** `LlmRequest { instructions, contents, tools, tool_choice }`; `LlmResponse { content, usage, finish_reason, error }`; the adapter builds OpenAI messages — assistant text and its tool calls in one message, `tool` role for results — and parses back; `kennel provider check --echo-request` prints the wire body without sending; a provider failure is a value in `LlmResponse`, not a panic.
+- **Proof:**
+  ```
+  $ kennel provider check --echo-request
+  {"model":"gpt-4.1-mini","messages":[{"role":"system","content":"You are a helpful assistant."},{"role":"user","content":"ping"}],"tools":[]}
+  $ kennel provider check
+  model=gpt-4.1-mini status=ok prompt_tokens=14 completion_tokens=1
+  ```
+- **Mock:** golden wire-format tests for assistant text, assistant plus two tool calls, and two tool results; response fixtures parse to the same `LlmResponse`; an error fixture returns `error` with no content.
+- **Done:** the echoed body matches the golden file; parse round trip holds; `error` never panics the caller.
+
+### T-v03-04 — `Agent` with `run`/`step`/`think`/`act`
+
+- **Reqs:** FR-201, FR-203
+- **Do:** `Agent { model, tools, instructions, max_steps, name }`; `run` appends the user event and loops `step` until a final answer or the step cap; `step` = prepare request → think → append the response event → act → append the result event → increment.
+- **Proof:**
+  ```
+  $ kennel ask "What is 1234*5678?" --trace
+  [trace] step=1 event=provider.response tool_calls=1
+  [trace] step=1 event=tool.result ok=true
+  [trace] step=2 event=provider.response final=true
+  answer: 7006652
+  steps=2
+  ```
+- **Mock:** a scripted provider; golden event sequences for a one-step and a two-step run; a `max_steps` fixture stops at N and returns partial output.
+- **Done:** the run returns output plus context; the two-step golden matches; no path loops without the step cap.
+
+### T-v03-05 — Trace, max steps, error-as-observation
+
+- **Reqs:** FR-202, FR-203, FR-204
+- **Do:** `--trace` prints events grouped by step with author and kind; the step cap ends with status `max_steps` and keeps partial output; a tool failure becomes a `tool_result` with `ok=false` and the loop continues; a provider failure after retries ends with `failed`.
+- **Proof:**
+  ```
+  $ kennel ask "Search for it" --mcp "flaky-mcp" --trace
+  [trace] step=1 event=tool.call tool=mcp:flaky:search
+  [trace] step=1 event=tool.result ok=false error="server exited during call"
+  [trace] step=2 event=provider.response final=true
+  answer: I could not search; here is what I know…
+  status=ok steps=2
+  $ kennel ask "…" --max-steps 1 --trace
+  status=max_steps steps=1
+  ```
+- **Mock:** fixtures for tool-error-then-recovery, step-cap, and provider-error; asserts distinct terminal statuses.
+- **Done:** three observable outcomes with three distinct statuses; the error text reaches the model in the next request.
+
+### T-v03-06 — Structured output through `final_answer`
+
+- **Reqs:** FR-206
+- **Do:** `--output <schema.json>` injects a `final_answer` tool, sets `tool_choice=required`, terminates only on its successful call, validates the payload and returns JSON; free text is not accepted as final when a schema is set.
+- **Proof:**
+  ```
+  $ kennel ask "Sentiment of: I love this" --output fixtures/sentiment.schema.json
+  {"sentiment":"positive","confidence":0.92}
+  ```
+- **Mock:** a scripted invalid-then-valid payload proves validation rejects once and the model retries; a free-text response with a schema set is not treated as final.
+- **Done:** typed JSON out; invalid payload retried with the error as observation; free text rejected when a schema is configured.
+
+### T-v03-07 — Multi-step golden run
+
+- **Reqs:** FR-201, FR-203, FR-204
+- **Do:** a recorded fixture of a two-call run — calculator, calculator, answer — replayed through `--replay`; the trace is compared against a golden file.
+- **Proof:**
+  ```
+  $ kennel ask "What is 6 times 7, then add the number of days in a week?" --replay tests/fixtures/multi_step.json --trace
+  [trace] step=1 event=tool.call tool=calculator args={"expression":"6*7"}
+  [trace] step=2 event=tool.result ok=true output="42"
+  [trace] step=3 event=tool.call tool=calculator args={"expression":"42+7"}
+  [trace] step=4 event=tool.result ok=true output="49"
+  [trace] step=5 event=provider.response final=true
+  answer: 49
+  steps=3
+  ```
+- **Mock:** golden trace equality with the fixture; asserts step count, tool arguments and ordering; runs twice to prove determinism.
+- **Done:** golden test in CI; identical output on repeated runs; no network.
+
+---
+
+## v0.4 — Knowledge
+
+The loop's first extension: internal data, search, and the filesystem. This version also introduces the **first durable state** — a local SQLite file for the corpus index. It is CLI state, not the platform store, and holds no runs, agents or users.
+
+**Gate:** `kennel ask "<question from the corpus>" --corpus fixtures/corpus` prints an answer citing `file#chunk`.
+
+| ID | Task | Size | Deps |
+|---|---|---|---|
+| T-v04-01 | Corpus ingest and chunking | M | T-v03-04 |
+| T-v04-02 | Embeddings and vector search | M | T-v04-01 |
+| T-v04-03 | Keyword fallback | S | T-v04-02 |
+| T-v04-04 | `search_knowledge` with citations | M | T-v04-02, T-v04-03 |
+| T-v04-05 | Structure-based file tools | M | T-v03-02 |
+| T-v04-06 | Tool callbacks and approval | M | T-v03-04 |
+
+### T-v04-01 — Corpus ingest and chunking
+
+- **Reqs:** FR-701, FR-702, FR-705
+- **Do:** `kennel corpus add <dir|file> --name <kb>` reads text, markdown, CSV, JSON and PDF, splits into fixed-length chunks with overlap, stores them in the local state file, and prints counts; `corpus list`, `corpus remove`; re-adding a document replaces its chunks rather than duplicating them. The PDF extractor choice is recorded in the ADR as a measured fact, not assumed.
+- **Proof:**
+  ```
+  $ kennel corpus add fixtures/corpus --name demo
+  demo: 3 documents, 41 chunks (size=800 overlap=100)
+  $ kennel corpus list
+  demo  fixtures/corpus  3 documents  41 chunks
+  ```
+- **Mock:** chunk-boundary tests (unicode, empty file, exact multiple, overlap); re-ingest asserts the chunk count is unchanged and chunk ids replaced; remove cascades; a scanned PDF with no text layer asserts a named error.
+- **Done:** counts as above; re-ingest does not duplicate; a PDF with a text layer extracts and a scanned one fails with a named error.
+
+### T-v04-02 — Embeddings and vector search
+
+- **Reqs:** FR-702, FR-703
+- **Do:** batched `/embeddings` calls; vectors stored with the chunk; cosine similarity in Rust; top-k with a score threshold; `kennel search "<query>" --corpus demo` prints score, `file#ordinal` and a snippet.
+- **Proof:**
+  ```
+  $ kennel search "Moon perigee distance" --corpus demo
+  0.83  moon.md#2   The Moon's perigee (closest approach) is 356,500 km
+  0.41  moon.md#1   The Moon orbits Earth at an average distance of…
+  ```
+- **Mock:** a stub embeddings endpoint with fixed vectors; asserts ranking order, the threshold cut, and batch size; an unrelated query returns no hit above the threshold.
+- **Done:** ranking deterministic against the stub; an unrelated query returns nothing; batching is capped and documented.
+
+### T-v04-03 — Keyword fallback
+
+- **Reqs:** FR-703
+- **Do:** a tokenized inverted index over the same chunks, used when vector scores fall below the threshold; `--mode keyword` forces it; one query contract for both modes. Moved to SQLite FTS5 at v0.8 with the platform store.
+- **Proof:**
+  ```
+  $ kennel search "perigee" --corpus demo --mode keyword
+  1.00  moon.md#2   The Moon's perigee (closest approach) is 356,500 km
+  ```
+- **Mock:** tokenizer and ranking tests; a query with no vector hit but an exact term returns the chunk through the fallback; an empty index returns an empty list, not an error.
+- **Done:** both modes share one contract; fallback fires only below threshold; the FTS5 swap is a v0.8 task with the same tests.
+
+### T-v04-04 — `search_knowledge` with citations
+
+- **Reqs:** FR-704
+- **Do:** a `search_knowledge(query, k)` tool; every hit carries `document`, `ordinal` and a snippet; the tool result lists citations; `kennel ask --corpus demo` registers it and the answer must cite.
+- **Proof:**
+  ```
+  $ kennel ask "How far is the Moon at perigee?" --corpus demo
+  The Moon's perigee is 356,500 km [moon.md#2].
+  tokens: prompt=612 completion=24 total=636
+  ```
+- **Mock:** fixture corpus plus stub embeddings; asserts the cited `document#ordinal` is the retrieved chunk; an unrelated question returns "no hits" and no citation.
+- **Done:** cited answer as above; every citation resolves to a stored chunk; no citation is invented.
+
+### T-v04-05 — Structure-based file tools
+
+- **Reqs:** FR-402
+- **Do:** `list_files`, `read_file` (text, CSV, JSON, with line numbers) and `unzip_file` with a size cap, an entry cap and a zip-slip guard; all confined to a configured root; registered with the agent.
+- **Proof:**
+  ```
+  $ kennel tool run list_files --args '{"path":"fixtures/workspace"}'
+  data.csv
+  notes.md
+  archive.zip
+  $ kennel tool run read_file --args '{"path":"fixtures/workspace/notes.md"}' | head -3
+  1  # Notes
+  2
+  3  The service restarts on deploy.
+  ```
+- **Mock:** traversal (`../`), absolute paths, zip-slip entries, oversized files and a decompression bomb each assert a typed error; unicode lines keep numbering.
+- **Done:** all escapes blocked; every failure is a tool error, not a panic; the three tools appear in `kennel tools list`.
+
+### T-v04-06 — Tool callbacks and approval
+
+- **Reqs:** FR-601, FR-604
+- **Do:** `before_tool` and `after_tool` callbacks with early exit; a dummy `delete_file` tool (returns a message, deletes nothing) as the gated example; `--approve <tool,…>` prompts on stdin before a listed tool runs; a denial becomes the tool result the model sees; an `after_tool` callback truncates oversized results.
+- **Proof:**
+  ```
+  $ printf 'n\n' | kennel ask "Delete notes.md" --approve delete_file
+  approve delete_file {"path":"notes.md"}? [y/N] n
+  [tool] delete_file -> denied by operator
+  The file was not deleted.
+  ```
+- **Mock:** callback order and early exit; denial is recorded as an observation and the tool is never executed (assert the side effect); truncation cap asserted on a 1 MB result.
+- **Done:** the prompt appears only for listed tools; a denial never executes; truncation is observable in the tool result. Durable approval records are v0.8.
+
+---
+
+## v0.5 — Memory
+
+The answer to context growth, continuity and persistence. Session and memory state live in the local CLI state file from v0.4; v0.8 imports them into the platform store.
+
+**Gate:** `kennel ask --session demo "What is my name?"` prints the name after a fresh process.
+
+| ID | Task | Size | Deps |
+|---|---|---|---|
+| T-v05-01 | Context strategies | L | T-v03-04 |
+| T-v05-02 | Token counting | S | T-v05-01 |
+| T-v05-03 | Sessions and continuation | M | T-v05-01 |
+| T-v05-04 | Pause and resume a pending tool call | M | T-v05-03 |
+| T-v05-05 | Long-term memory | L | T-v05-03 |
+| T-v05-06 | Recall | M | T-v05-05 |
+
+### T-v05-01 — Context strategies
+
+- **Reqs:** FR-502
+- **Do:** a pure `build_request(context, policy)`; strategies: sliding window, tool-result compaction, summarization with a provider call, and hierarchical (recent full + older summary); `--context <policy>` selects one; the event log is never modified.
+- **Proof:**
+  ```
+  $ kennel ask "…" --context sliding:8 --trace
+  context: strategy=sliding kept=8 dropped=12 tokens_est=3100
+  [trace] step=1 event=provider.request messages=8
+  ```
+- **Mock:** table tests per strategy; a purity test (same context and policy produce the same request); a test asserting the event count is unchanged after optimization.
+- **Done:** each strategy observable in the trace; the log unchanged; the request is testable without a provider.
+
+### T-v05-02 — Token counting
+
+- **Reqs:** FR-503
+- **Do:** an estimator per message and per tool definition (chars/4 by default, pluggable), recorded per request; the trace shows estimated and provider-reported counts side by side.
+- **Proof:**
+  ```
+  $ kennel ask "…" --trace
+  tokens: estimated=3120 reported=3187 delta=+67
+  ```
+- **Mock:** estimator table tests; an output test asserts both numbers are printed; an unknown estimator falls back and says so on the same line.
+- **Done:** both numbers visible; the delta is not silently hidden; the fallback is named.
+
+### T-v05-03 — Sessions and continuation
+
+- **Reqs:** FR-501
+- **Do:** `Session { id, agent, events, last_active }`; `--session <id>` continues a session across processes; `kennel session list` and `kennel session show`; `kennel state dir` prints where the state file lives; state in the local state file; no session means no history.
+- **Proof:**
+  ```
+  $ kennel ask --session demo "My name is Ada."
+  Noted.
+  $ kennel ask --session demo "What is my name?"
+  Ada.
+  $ kennel session list
+  demo  2 runs  last=2026-12-10T09:14Z
+  ```
+- **Mock:** two runs in one session share events; two sessions stay isolated; a run without a session starts empty; state file round trip.
+- **Done:** as above; a fresh process continues; separate sessions do not leak.
+
+### T-v05-04 — Pause and resume a pending tool call
+
+- **Reqs:** FR-602, FR-604
+- **Do:** a gated tool returns `Pending { tool_call, args }`; the run serializes its context and pending call with status `paused`; `kennel resume <run> --approve|--deny` continues in a new process without re-asking the model for the call.
+- **Proof:**
+  ```
+  $ kennel ask "Delete notes.md" --session demo --gate delete_file
+  paused run=01J9Z8Q2 tool=delete_file args={"path":"notes.md"}
+  $ kennel resume 01J9Z8Q2 --approve
+  resumed: tool executed
+  answer: notes.md deleted
+  ```
+- **Mock:** pause → approve; pause → deny → the model adapts; an assertion that resume emits exactly one `tool.call` for the paused id (it is not re-requested).
+- **Done:** both flows; pending state survives a new process; denial reaches the model as an observation.
+
+### T-v05-05 — Long-term memory
+
+- **Reqs:** FR-504
+- **Do:** after a run, extract durable facts through structured output; normalize and dedupe; store with an embedding and the source run id; `kennel memory list`.
+- **Proof:**
+  ```
+  $ kennel ask --session demo "My timezone is CET."
+  Noted.
+  $ kennel memory list
+  timezone=CET  source=01J9Z8Q2  session=demo
+  ```
+- **Mock:** a stubbed extraction returns two facts, one duplicate, and asserts one row; a test asserts provenance is recorded; a restart test reads the same rows.
+- **Done:** dedupe holds; every memory carries its source run; survives restart.
+
+### T-v05-06 — Recall
+
+- **Reqs:** FR-505
+- **Do:** a `recall(query)` tool and an optional pre-call injection; a per-session toggle; results cite the memory id.
+- **Proof:**
+  ```
+  $ kennel ask --session other "What timezone am I in?"
+  CET [memory:01J9Z8Q4]
+  ```
+- **Mock:** fixed embeddings rank the right memory first; the toggle off removes both the tool and the injection; a query with no memory above threshold says so.
+- **Done:** recall cited by id; both injection paths toggle together.
+
+---
+
+## v0.6 — Planning and reflection
+
+Two tools and a recovery loop. Neither is a new engine path: both are ordinary tool calls.
+
+**Gate:** `kennel ask "<task>" --plan --reflect --trace` prints the plan and a recovered failure.
+
+| ID | Task | Size | Deps |
+|---|---|---|---|
+| T-v06-01 | `create_tasks` planning tool | M | T-v03-04 |
+| T-v06-02 | `reflect` tool | M | T-v06-01 |
+| T-v06-03 | Failure-recovery fixture | M | T-v06-02 |
+| T-v06-04 | Integration in the trace | S | T-v06-03 |
+
+### T-v06-01 — `create_tasks` planning tool
+
+- **Reqs:** FR-801
+- **Do:** a `create_tasks` tool taking ordered items; the plan lives in context state; `kennel ask --plan` prints steps with `pending`/`active`/`done`; the plan survives context optimization.
+- **Proof:**
+  ```
+  $ kennel ask "Research X and write it up" --plan --trace
+  plan:
+    1 [pending] search sources
+    2 [pending] extract findings
+    3 [pending] write the summary
+  ```
+- **Mock:** the plan is written to state; compaction keeps it; the event log shows an ordinary `tool.call`/`tool.result` pair.
+- **Done:** plan visible; survives compaction; no new loop branch.
+
+### T-v06-02 — `reflect` tool
+
+- **Reqs:** FR-802
+- **Do:** a `reflect` tool capturing `{ failure, analysis, next_approach }`; the revision is visible in the trace and in the next request; still an ordinary tool call.
+- **Proof:**
+  ```
+  $ kennel ask "…" --reflect --trace
+  [trace] step=2 event=tool.call tool=reflect args={"failure":"search returned 0 results",...}
+  [trace] step=2 event=tool.result tool=reflect ok=true
+  ```
+- **Mock:** asserts a `tool.call`/`tool.result` pair and no additional event kind; the next request contains the reflection text.
+- **Done:** ordinary tool call; state visible; next request carries the revision.
+
+### T-v06-03 — Failure-recovery fixture
+
+- **Reqs:** FR-802, FR-803
+- **Do:** a fixture tool that fails N times; with `--reflect` the agent records an analysis and changes approach; without it the run ends at `max_steps`.
+- **Proof:**
+  ```
+  $ kennel ask "…" --replay fixtures/always_fails.json --reflect --trace
+  [trace] step=1 event=tool.result ok=false error="404"
+  [trace] step=2 event=tool.call tool=reflect
+  [trace] step=3 event=tool.result ok=true
+  answer: …
+  status=ok steps=3
+  ```
+- **Mock:** two golden runs, with and without reflection; asserts `ok` versus `max_steps`.
+- **Done:** recovery with reflection, failure without; both deterministic and offline.
+
+### T-v06-04 — Integration in the trace
+
+- **Reqs:** FR-803
+- **Do:** register both tools normally; render plan and reflection inline in the trace; no special case in `step` or `act`.
+- **Proof:**
+  ```
+  $ kennel ask "…" --plan --reflect --replay fixtures/combined.json --trace
+  plan: 3 steps
+  [trace] step=2 event=tool.call tool=reflect
+  [trace] step=3 event=tool.call tool=create_tasks args={"items":[…]}
+  answer: …
+  ```
+- **Mock:** golden trace for the combined fixture; a test asserts enabling both tools changes no event kind and adds no branch to the step counter.
+- **Done:** combined fixture passes; trace shows both; the loop is untouched.
+
+---
+
+## v0.7 — Code execution
+
+The step from predefined tools to a workspace. Kennel uses wasmtime and a run-scoped directory rather than a hosted sandbox service — same isolation requirement, different substrate (ADR 0001). The workspace therefore offers files, not a shell: there is no `bash` tool because there is no host shell inside the sandbox.
+
+**Gate:** `kennel sandbox run fixtures/wordcount.wasm --input '{"text":"a b c"}'` prints the result and `fuel_used=…`.
+
+| ID | Task | Size | Deps |
+|---|---|---|---|
+| T-v07-01 | Sandbox engine and `run_wasm` | L | T-v03-02 |
+| T-v07-02 | Trap classification and adversarial limits | M | T-v07-01 |
+| T-v07-03 | Register a WASM module as a tool | M | T-v07-01 |
+| T-v07-04 | Run workspace and file tools | M | T-v07-01 |
+| T-v07-05 | Skills with progressive disclosure | M | T-v07-03 |
+
+### T-v07-01 — Sandbox engine and `run_wasm`
+
+- **Reqs:** FR-901, FR-902, FR-903
+- **Do:** a wasmtime engine with a per-instance store; memory cap (default 128 MB), fuel and an epoch timeout; no WASI network; a `run_wasm` tool with JSON in and out; `kennel sandbox run <module.wasm> --input '<json>'` prints the result and the limits used.
+- **Proof:**
+  ```
+  $ kennel sandbox run fixtures/wordcount.wasm --input '{"text":"a b c"}'
+  {"words":3}
+  fuel_used=18422 memory_peak_kb=512
+  ```
+- **Mock:** a module fixture with the JSON ABI; output-size cap; an import table assertion proving no network import exists; a test that the instance is dropped after the call.
+- **Done:** runs inside the sandbox; no network import; limits reported.
+
+### T-v07-02 — Trap classification and adversarial limits
+
+- **Reqs:** FR-902, FR-904
+- **Do:** classify fuel exhaustion, memory growth, epoch timeout and a guest trap; each becomes a distinct tool error; adversarial fixtures: infinite loop, memory bomb, malformed JSON, output flood.
+- **Proof:**
+  ```
+  $ kennel sandbox run fixtures/infinite_loop.wasm --fuel 1000000
+  error: fuel exhausted after 1000000 units
+  $ kennel sandbox run fixtures/memory_bomb.wasm
+  error: memory limit exceeded (128 MB)
+  ```
+- **Mock:** one fixture per trap class asserts its own message; the host RSS is sampled around each run and must stay under the test budget; no test may abort the process.
+- **Done:** distinct messages; host survives every fixture; limits measured, not assumed.
+
+### T-v07-03 — Register a WASM module as a tool
+
+- **Reqs:** FR-407
+- **Do:** register a `.wasm` module with a declared JSON schema as a tool; the agent sees it like any other tool; the call runs in the sandbox with the same limits.
+- **Proof:**
+  ```
+  $ kennel tools add fixtures/wordcount.wasm --name wordcount --schema fixtures/wordcount.schema.json
+  registered wordcount (wasm)
+  $ kennel ask "Count the words in 'a b c'" --tools wordcount
+  3
+  ```
+- **Mock:** registry entry and schema passthrough; a call through the agent asserts the sandbox path was used; a missing module is a load error, not a run error.
+- **Done:** the agent calls it; limits apply; the schema is the registered one, not a guess.
+
+### T-v07-04 — Run workspace and file tools
+
+- **Reqs:** FR-905, FR-402
+- **Do:** a directory per run; read, write and list confined to it; optional read-only mounts; cleanup on exit and by retention; `--workspace-dir` prints the path.
+- **Proof:**
+  ```
+  $ kennel ask "Write the word count to out.txt" --workspace-dir
+  workspace=/…/runs/01J9ZA31
+  answer: wrote out.txt
+  $ cat /…/runs/01J9ZA31/out.txt
+  3
+  ```
+- **Mock:** run A cannot read run B's directory; traversal and symlink escapes blocked; cleanup removes the directory; a read-only mount rejects writes.
+- **Done:** confinement proven by test; cleanup verified; no host path outside the workspace is reachable.
+
+### T-v07-05 — Skills with progressive disclosure
+
+- **Reqs:** FR-406
+- **Do:** a skills directory with `SKILL.md` (name, one-line description, body); the prompt receives name and description only; a `read_skill` tool fetches the body on demand.
+- **Proof:**
+  ```
+  $ kennel skills list --skills ./skills
+  pdf-merge  Merge PDFs into one file  (body 4.1 KB)
+  $ kennel ask "Merge these PDFs" --skills ./skills --trace
+  [trace] step=1 event=tool.call tool=read_skill args={"name":"pdf-merge"}
+  ```
+- **Mock:** asserts the prompt contains only the summaries (byte count), the body is read only when called, and a missing skill is a tool error.
+- **Done:** prompt size bounded; body on demand; the trace shows both.
+
+---
+
+## v0.8 — Multi-agent and the platform
+
+Multi-agent orchestration is the last capability, and the point where the platform begins. It starts here because a tree of runs, costs and children is the first thing that cannot be operated from a terminal. The CLI state from v0.4/v0.5 is imported into the store on first boot.
+
+**Gate:** `kennel runs tree <parent-id>` prints the parent run and its three children (sequential, parallel, loop).
+
+| ID | Task | Size | Deps |
+|---|---|---|---|
+| T-v08-01 | Sequential, parallel and loop workflows | L | T-v03-04 |
+| T-v08-02 | Agent-as-tool, transfer and the agent tree | L | T-v08-01 |
+| T-v08-03 | A2A server and client | L | T-v08-02 |
+| T-v08-04 | Platform shell: schema, run/event store, auth | L | T-v08-03 |
+| T-v08-05 | Worker, live trace, cancel, recovery | L | T-v08-04 |
+| T-v08-06 | Dashboard, run tree and screens | L | T-v08-05 |
+| T-v08-07 | Budgets and schedules | L | T-v08-05 |
+| T-v08-08 | Approvals inbox and expiry | M | T-v08-05 |
+
+### T-v08-01 — Sequential, parallel and loop workflows
+
+- **Reqs:** FR-1001
+- **Do:** a workflow definition over existing agents in sequential, parallel and loop form; loop stop conditions (max iterations, model-declared done) with a hard cap; `kennel run workflow <file>`; child outputs in order.
+- **Proof:**
+  ```
+  $ kennel run workflow fixtures/wf-seq.toml
+  [1] researcher -> "three sources found"
+  [2] writer -> "draft written"
+  done 2 steps
+  ```
+- **Mock:** one fixture per pattern; bounded concurrency; a loop cap test; a workflow step that is itself a workflow.
+- **Done:** three patterns from one file format; compose works; no unbounded loop.
+
+### T-v08-02 — Agent-as-tool, transfer and the agent tree
+
+- **Reqs:** FR-1002, FR-1003, FR-1004
+- **Do:** an `AgentTool` adapter with isolated context returning only the child's output; a `transfer_to_agent` tool sharing context; tree validation (unique names, no cycles); child runs linked to their parent.
+- **Proof:**
+  ```
+  $ kennel ask "Research and write" --tree --trace
+  agent:orchestrator
+    agent:researcher (tool) -> "three sources found"
+    agent:writer (transfer) -> "draft written"
+  ```
+- **Mock:** a child cannot see parent events (isolation); a transfer does share them; a cycle and a duplicate name are rejected at load; child totals roll up.
+- **Done:** both patterns; tree printed; invalid trees rejected before a run starts.
+
+### T-v08-03 — A2A server and client
+
+- **Reqs:** FR-1006
+- **Do:** the card at `/.well-known/agent.json`; task send and task get mapped to a run; a client tool that calls a remote agent; a token for auth. The subset is fixed by PRD §11 decision 2.
+- **Proof:**
+  ```
+  $ curl -s localhost:9999/.well-known/agent.json | jq -r .name
+  math_expert
+  $ kennel ask "What is 2+2 via the remote agent?" --a2a http://localhost:9999
+  4
+  ```
+- **Mock:** a conformance fixture for the card and the task exchange; an unauthenticated call is rejected; a timeout is a tool error.
+- **Done:** remote call works; the card matches the fixture; auth enforced; the spike's revision pinned in the ADR.
+
+### T-v08-04 — Platform shell: schema, run/event store, auth
+
+- **Reqs:** FR-101, FR-102, FR-103, FR-104, FR-105, FR-106, FR-202, FR-1401, FR-1402, FR-1403, FR-1404
+- **Do:** migrations for the PRD §4 tables; the run/event store; agent and version authoring with immutable versions and validation; login, API tokens, route guard and failed-login limit; import the local CLI state; `kennel db migrate`, `kennel serve`.
+- **Proof:**
+  ```
+  $ kennel db migrate
+  migrated 17 tables
+  $ kennel serve &
+  listening on 127.0.0.1:3000
+  $ curl -s -o /dev/null -w '%{http_code}\n' localhost:3000/runs
+  302
+  ```
+- **Mock:** migration up/down; request tests for anonymous redirect, token auth, agent create/validate, version immutability; the imported state appears once and only once.
+- **Done:** schema applies and reverses; anonymous access redirects; editing creates a new version and leaves the old one runnable.
+
+### T-v08-05 — Worker, live trace, cancel, recovery
+
+- **Reqs:** FR-1101, FR-205, FR-208, FR-209, FR-1303, FR-202, FR-301, FR-302
+- **Do:** a run is enqueued with `run_id` only; the worker claims atomically, heartbeats per step, resumes from events; an SSE endpoint tails by `seq`; cancel between steps; a startup task requeues stuck runs. Provider deltas are relayed as `provider.delta` events so the live view renders text as it arrives.
+- **Proof:**
+  ```
+  $ kennel run start --agent demo --input "What is 2 + 2?"
+  run=01J9ZB44 status=queued
+  $ curl -sN localhost:3000/runs/01J9ZB44/events/stream | head -4
+  data: {"seq":1,"kind":"run.started"}
+  data: {"seq":2,"kind":"step.started"}
+  data: {"seq":3,"kind":"provider.request"}
+  data: {"seq":4,"kind":"provider.response"}
+  ```
+- **Mock:** double enqueue yields one execution; a killed worker resumes without repeating a tool side effect; two SSE clients at different cursors see the same order.
+- **Done:** live trace; cancel; recovery; no duplicate effects.
+
+### T-v08-06 — Dashboard, run tree and screens
+
+- **Reqs:** FR-1005, FR-1301, FR-1302, FR-1305, FR-1306, FR-1309, FR-1310
+- **Do:** the dashboard; agents index/edit/versions/diff; run detail with child runs nested and collapsible; sessions, corpus and settings screens; server-side pagination; no JS build step; `kennel runs tree <id>` prints the same tree from the store for a terminal proof.
+- **Proof:**
+  ```
+  $ kennel runs tree 01J9ZB44
+  01J9ZB44  demo  "Research and write"
+  ├── 01J9ZC01  researcher
+  ├── 01J9ZC02  writer
+  └── 01J9ZC03  reviewer
+  $ curl -s localhost:3000/runs/01J9ZB44 | grep -c 'data-run-id'
+  4
+  ```
+- **Mock:** a request test per screen; a query-count assertion for the tree page (no N+1); pagination boundaries.
+- **Done:** a three-run tree renders; every screen works with JS off; counts come from indexed queries.
+
+### T-v08-07 — Budgets and schedules
+
+- **Reqs:** FR-1501, FR-1502, FR-1503, FR-1504, FR-1101, FR-1102, FR-1103, FR-1104, FR-1307
+- **Do:** per-version token and USD budgets plus a daily cap; enforcement before each provider call using spend plus an estimate; `budget_exceeded` with the amount recorded; cron schedules with next-run, pause/resume, duplicate suppression, no backfill.
+- **Proof:**
+  ```
+  $ kennel run start --agent demo --budget 0.01 --input "…"
+  run=01J9ZB90 status=budget_exceeded spent=$0.0104
+  $ kennel schedule add --agent demo --cron "0 9 * * *" --tz Europe/Berlin
+  next=2026-12-11T08:00:00Z
+  ```
+- **Mock:** no provider call after the cap; two ticks in one window enqueue one run; a missed window is skipped; the next-run time is correct across a DST boundary.
+- **Done:** the hard stop; one run per window; spend visible.
+
+### T-v08-08 — Approvals inbox and expiry
+
+- **Reqs:** FR-601, FR-602, FR-603, FR-604, FR-605, FR-606, FR-1304
+- **Do:** `waiting_approval` as a persisted state; an approval row per gated call; the inbox; approve and deny resume by enqueue; a configurable expiry task; decisions are immutable and attributable.
+- **Proof:**
+  ```
+  $ curl -s localhost:3000/approvals | grep -c 'delete_file'
+  1
+  $ kennel approvals approve 01J9ZBA7
+  run=01J9ZB44 status=queued
+  ```
+- **Mock:** approve, deny and expire flows; a double decision is rejected; the worker exits without consuming a step.
+- **Done:** three flows correct; decision immutable; the trace shows the decision once.
+
+---
+
+## v0.9 — Evaluation
+
+The plan closes with measurement. By the time this version starts, everything needed to measure exists: ordered traces, a store, and multi-step runs to turn into cases.
+
+**Gate:** `kennel eval gate --dataset smoke --version 3 --min-score 0.8` exits 1 and names the failing case.
+
+| ID | Task | Size | Deps |
+|---|---|---|---|
+| T-v09-01 | Spans and OTLP export | M | T-v08-05 |
+| T-v09-02 | Metrics | M | T-v09-01 |
+| T-v09-03 | Datasets and cases from runs | M | T-v08-06 |
+| T-v09-04 | Rubrics and the eval runner | L | T-v09-03 |
+| T-v09-05 | LLM-as-judge | M | T-v09-04 |
+| T-v09-06 | Eval UI and the regression gate | M | T-v09-05 |
+
+### T-v09-01 — Spans and OTLP export
+
+- **Reqs:** FR-1201
+- **Do:** spans for run, step, provider call and tool call with duration and attributes; an OTLP exporter behind a flag, off by default; no provider or tool payload containing a secret.
+- **Proof:**
+  ```
+  $ kennel trace export --run 01J9ZB44 --format jsonl | wc -l
+  12
+  ```
+- **Mock:** the span tree shape; the exporter is off unless configured; a redaction test over exported attributes.
+- **Done:** spans exist for all four levels; export works with a local collector; nothing secret leaves.
+
+### T-v09-02 — Metrics
+
+- **Reqs:** FR-1202
+- **Do:** runs by status, tokens and USD per day, p50/p95 duration, queue depth, failure count; single-query aggregates; `kennel metrics` prints the table.
+- **Proof:**
+  ```
+  $ kennel metrics --days 1
+  runs=42 ok=38 failed=3 max_steps=1  tokens=184k  cost=$0.71  p50=1.9s p95=6.4s
+  ```
+- **Mock:** a seeded fixture asserts every number; a query-count test asserts a constant number of queries regardless of rows.
+- **Done:** numbers match the fixture; query count constant; the dashboard reads the same aggregates.
+
+### T-v09-03 — Datasets and cases from runs
+
+- **Reqs:** FR-1203
+- **Do:** create a case from a run (input, expected, failure tag), a manual editor, CSV import/export; a fixed failure-tag list from an open-coding pass over failed runs.
+- **Proof:**
+  ```
+  $ kennel eval case add --run 01J9ZB44 --tag wrong-tool
+  case 7 added to dataset smoke (1 new, 7 total)
+  ```
+- **Mock:** CSV round trip; an unknown tag is rejected with the allowed list; a case keeps its source run id.
+- **Done:** a failed run becomes a case in one command; tags are closed; provenance kept.
+
+### T-v09-04 — Rubrics and the eval runner
+
+- **Reqs:** FR-1204, FR-1205
+- **Do:** a rubric per case (pass/fail first, optional graded criteria); a background eval over a dataset against a pinned version; aggregate score and cost; cancellation.
+- **Proof:**
+  ```
+  $ kennel eval run --dataset smoke --version 3
+  7/10 passed  score=0.70  cost=$0.042
+  ```
+- **Mock:** a 50-case fixture respects concurrency and budget caps; results are deterministic with a stub; a cancelled run stops.
+- **Done:** score and cost as above; concurrency bounded; cancellation leaves a usable partial run.
+
+### T-v09-05 — LLM-as-judge
+
+- **Reqs:** FR-1206
+- **Do:** a rubric judge with its own model configuration (PRD §11 decision 6), rationale stored, a fixed prompt, one retry on a malformed verdict.
+- **Proof:**
+  ```
+  $ kennel eval run --dataset smoke --version 3 --judge
+  case 4  fail  rationale="expected 7006652, answer cited 7006653"
+  ```
+- **Mock:** a fixed judge response reproduces the same score and rationale; a malformed verdict retries once then fails the case, not the run.
+- **Done:** rationale stored; reproducible under a stub; judge model independent of the agent model.
+
+### T-v09-06 — Eval UI and the regression gate
+
+- **Reqs:** FR-1207, FR-1308
+- **Do:** dataset list, eval run detail, a side-by-side comparison of two versions, and `kennel eval gate` exiting non-zero below the threshold; the CI form documented.
+- **Proof:**
+  ```
+  $ kennel eval gate --dataset smoke --version 3 --min-score 0.8; echo "exit=$?"
+  regression: 7/10 < 0.80 (failed: case 4 wrong-tool)
+  exit=1
+  ```
+- **Mock:** the gate passes at 0.9 and fails at 0.7 with matching exit codes; the comparison page shows score and cost deltas.
+- **Done:** a regression blocks; the failing case is named; the UI shows both versions.
+
+---
+
+## v1.0 — Operable (hardening)
+
+No new capability. The system that exists must survive a day, a restart and a disk.
+
+**Gate:** `kennel soak --hours 24` prints `soak ok` with peak RSS inside the budget; `kennel backup restore --verify` prints `checksum ok`.
+
+| ID | Task | Size | Deps |
+|---|---|---|---|
+| T-v10-01 | Retention, archive and the performance harness | M | T-v08-05 |
+| T-v10-02 | Container image and verified backup | M | T-v08-04 |
+| T-v10-03 | 24-hour soak | M | T-v10-01 |
+| T-v10-04 | Hardening and release checklist | M | T-v10-02, T-v10-03 |
+
+### T-v10-01 — Retention, archive and the performance harness
+
+- **Reqs:** §6.1, §6.3, §10
+- **Do:** 90-day event retention by default; archive completed runs to a second SQLite file; vacuum schedule; a harness with 100k runs and 1M events measuring list, tail, dashboard and append.
+- **Proof:**
+  ```
+  $ kennel db archive --before 90d
+  archived 412 runs, 1.2M events
+  $ kennel bench --runs 100000
+  runs.list.p95=64ms  events.tail.p95=11ms  event.append.p95=2ms
+  ```
+- **Mock:** an archived run is still readable; thresholds fail CI when exceeded; the archive file opens independently.
+- **Done:** disk bounded under a simulated 90-day load; numbers recorded in `docs/architecture.md`.
+
+### T-v10-02 — Container image and verified backup
+
+- **Reqs:** §6.1, §6.2
+- **Do:** multi-stage build with LTO and strip; a runtime image with a volume for SQLite and uploads; Litestream WAL shipping; a restore procedure; `kennel backup restore --verify`.
+- **Proof:**
+  ```
+  $ docker run --rm kennel:v1.0 --version
+  kennel 1.0.0
+  $ kennel backup restore --verify
+  checksum ok (1.2 GB, 412 runs)
+  ```
+- **Mock:** a restore drill in CI against a seeded database compares a checksum of the seeded rows.
+- **Done:** image boots on a 2 GB VM; restore verified; procedure in the operations guide.
+
+### T-v10-03 — 24-hour soak
+
+- **Reqs:** §6.1, §9
+- **Do:** scheduled and manual runs for 24 hours on the target VPS class; track RSS, database growth, error rate and queue lag.
+- **Proof:**
+  ```
+  $ kennel soak --hours 24
+  soak ok runs=288 rss_peak=198MB db=412MB errors=0 queue_lag_max=3s
+  ```
+- **Mock:** a 10-minute scaled-down soak in CI asserts no leak beyond a fixed slope and no stuck run.
+- **Done:** 24 hours inside the memory budget; numbers recorded; any tuning task filed, not guessed.
+
+### T-v10-04 — Hardening and release checklist
+
+- **Reqs:** §6.4, §12
+- **Do:** review auth, CSRF, SSRF, WASM limits, secret handling and approval tampering; secure cookies behind TLS; fail-fast on a default secret; dependency and license audit; `kennel doctor --production` runs the checklist; the §12 walkthrough.
+- **Proof:**
+  ```
+  $ kennel doctor --production
+  config ok  secrets ok  cookies ok  limits ok  backup ok
+  $ cargo deny check
+  advisories ok  licenses ok  bans ok
+  ```
+- **Mock:** a production-config test asserts startup fails on a default secret and on a missing encryption key.
+- **Done:** no open high-severity finding; every §12 criterion linked to evidence; tag `v1.0.0`.
+
+---
+
+## What is deliberately absent
+
+- **No HTTP server, database schema for runs, dashboard, auth, budgets, approvals inbox or scheduler before v0.8.** The v0.4/v0.5 state file is CLI state.
+- **No crate split before the platform exists.** One binary, one `Cargo.toml`, modules added by the version that needs them (see `docs/architecture.md` §1).
+- **No CI beyond fmt, clippy and test until v0.1's gate is green.** The gate matrix grows with the version that needs it.
+- **No task for a type nobody uses yet.** If a task ships a type with no command and no test, it is in the wrong place.
