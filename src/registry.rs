@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+use crate::context::ExecutionContext;
 use crate::tool::{Tool, ToolError};
 
 pub struct ToolRegistry {
@@ -88,8 +89,16 @@ impl ToolRegistry {
         self.callable().map(|(_, tool)| tool.definition()).collect()
     }
 
-    pub fn run(&self, name: &str, args: &Value) -> Result<String, ToolError> {
-        self.get(name)?.run(args)
+    /// The one dispatch path. Every caller — `kennel tool run`, `kennel ask`
+    /// and, from T-v03-04, the agent loop — comes through here with the run's
+    /// context, so a local tool and an MCP proxy are called the same way.
+    pub fn run(
+        &self,
+        name: &str,
+        ctx: &ExecutionContext,
+        args: &Value,
+    ) -> Result<String, ToolError> {
+        self.get(name)?.run(ctx, args)
     }
 
     /// The number of registrations, allowlisted or not. The callable count is

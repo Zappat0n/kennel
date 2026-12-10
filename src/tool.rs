@@ -9,12 +9,20 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde_json::{Map, Value, json};
 
+use crate::context::ExecutionContext;
+
+/// One contract for every tool, local or remote.
+///
+/// `execute` — spelled [`Tool::run`] — receives the run's
+/// [`ExecutionContext`], so a tool can read the run id and the state the loop
+/// seeded without importing the agent loop. A tool that needs none of it ignores
+/// the argument; the registry still passes it, and there is no second signature.
 pub trait Tool {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     /// The `{"type":"function","function":{…}}` object sent on the wire.
     fn definition(&self) -> Value;
-    fn run(&self, args: &Value) -> Result<String, ToolError>;
+    fn run(&self, ctx: &ExecutionContext, args: &Value) -> Result<String, ToolError>;
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -23,6 +23,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::context::ExecutionContext;
 use crate::tool::{Tool, ToolError};
 
 /// The protocol version this client offers. The server's answer governs; a
@@ -528,7 +529,11 @@ impl Tool for McpToolProxy {
     /// error's own text (`server exited`, `server timed out`, …); the run's
     /// `[tool]` line already adds its `error:` prefix, so a second one would
     /// only read `error: tool error: …`.
-    fn run(&self, args: &Value) -> Result<String, ToolError> {
+    ///
+    /// The context is accepted and ignored: the MCP protocol has no slot for a
+    /// run id or a state map. The signature is the same as a local tool's,
+    /// which is the point — the registry never branches on kind.
+    fn run(&self, _ctx: &ExecutionContext, args: &Value) -> Result<String, ToolError> {
         self.client
             .borrow_mut()
             .call_tool(&self.tool_name, args)
