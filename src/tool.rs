@@ -19,9 +19,25 @@ pub trait Tool {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ToolError {
-    InvalidArguments { message: String },
-    Evaluation { message: String },
-    UnknownTool { name: String },
+    InvalidArguments {
+        message: String,
+    },
+    Evaluation {
+        message: String,
+    },
+    InvalidName {
+        name: String,
+    },
+    Duplicate {
+        name: String,
+    },
+    NotAllowed {
+        name: String,
+    },
+    UnknownTool {
+        name: String,
+        available: Vec<String>,
+    },
 }
 
 impl fmt::Display for ToolError {
@@ -29,7 +45,25 @@ impl fmt::Display for ToolError {
         match self {
             ToolError::InvalidArguments { message } => write!(f, "invalid arguments: {message}"),
             ToolError::Evaluation { message } => f.write_str(message),
-            ToolError::UnknownTool { name } => write!(f, "unknown tool `{name}`"),
+            ToolError::InvalidName { .. } => f.write_str("tool name cannot be empty"),
+            ToolError::Duplicate { name } => {
+                write!(f, "a tool named '{name}' is already registered")
+            }
+            ToolError::NotAllowed { name } => {
+                write!(f, "tool '{name}' is not allowed for this run")
+            }
+            ToolError::UnknownTool { name, available } => {
+                let available = if available.is_empty() {
+                    "none".to_owned()
+                } else {
+                    available.join(", ")
+                };
+
+                write!(
+                    f,
+                    "tool '{name}' is not registered (available: {available})"
+                )
+            }
         }
     }
 }

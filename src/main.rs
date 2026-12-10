@@ -31,6 +31,7 @@ enum Command {
         name: String,
         args: String,
     },
+    ToolsList,
 }
 
 fn main() -> ExitCode {
@@ -51,6 +52,7 @@ fn main() -> ExitCode {
         } => ask(&prompt, overrides, trace),
         Command::ToolSchema(name) => tool_schema(&name),
         Command::ToolRun { name, args } => tool_run(&name, &args),
+        Command::ToolsList => tools_list(),
     }
 }
 
@@ -64,6 +66,7 @@ fn parse(args: impl Iterator<Item = String>) -> Command {
         Some("provider") => parse_provider(&args[1..]),
         Some("ask") => parse_ask(&args[1..]),
         Some("tool") => parse_tool(&args[1..]),
+        Some("tools") => parse_tools(&args[1..]),
         _ => Command::Usage,
     }
 }
@@ -161,10 +164,25 @@ fn parse_tool(args: &[String]) -> Command {
     }
 }
 
+/// `tools list` is the whole supported shape; a bare `tools` is a usage error,
+/// not a default listing.
+fn parse_tools(args: &[String]) -> Command {
+    match args {
+        [subcommand] if subcommand == "list" => Command::ToolsList,
+        _ => Command::Usage,
+    }
+}
+
 fn tool_schema(name: &str) -> ExitCode {
-    match tools::definition(name) {
+    let registry = tools::registry();
+
+    match registry.get(name) {
         // `Value`'s `Display` is `serde_json::to_string`: compact, one line.
-        Ok(definition) => emit(io::stdout(), &definition.to_string(), ExitCode::SUCCESS),
+        Ok(tool) => emit(
+            io::stdout(),
+            &tool.definition().to_string(),
+            ExitCode::SUCCESS,
+        ),
         Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     }
 }
@@ -181,10 +199,30 @@ fn tool_run(name: &str, args: &str) -> ExitCode {
         }
     };
 
-    match tools::run(name, &parsed) {
+    let registry = tools::registry();
+
+    match registry.run(name, &parsed) {
         Ok(result) => emit(io::stdout(), &result, ExitCode::SUCCESS),
         Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     }
+}
+
+/// One line per callable tool, two spaces between name and description. An
+/// empty registry writes nothing at all, so `emit`'s newline is not spent on a
+/// blank line the proof does not have.
+fn tools_list() -> ExitCode {
+    let registry = tools::registry();
+    let lines: Vec<String> = registry
+        .list()
+        .into_iter()
+        .map(|(name, description)| format!("{name}  {description}"))
+        .collect();
+
+    if lines.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+
+    emit(io::stdout(), &lines.join("\n"), ExitCode::SUCCESS)
 }
 
 fn config_check(overrides: Overrides) -> ExitCode {
