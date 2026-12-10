@@ -11,7 +11,10 @@ use tempfile::TempDir;
 
 const PROMPT: &str = "What is the capital of France?";
 const CHAT_PARIS: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"Paris."},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"completion_tokens":2,"total_tokens":20,"cost":0,"opencode":{"billing_source":"go"}}}"#;
+/// The golden trace's response: content `4`, usage 18/2, `finish_reason=stop`.
+const CHAT_TRACE: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"4"},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"completion_tokens":2,"total_tokens":20}}"#;
 const ERROR_401: &str = include_str!("fixtures/openai/error_401.json");
+const SECRET: &str = "sk-trace-DO-NOT-PRINT";
 
 fn workspace() -> TempDir {
     tempfile::tempdir().expect("failed to create a temp directory")
@@ -255,6 +258,150 @@ fn an_unknown_flag_is_a_usage_error() {
     assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
     assert!(
         stderr(&output).contains("Usage"),
+        "stderr: {:?}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn trace_is_four_contiguous_lines_on_stderr_and_stdout_is_unchanged() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let mock = server
+        .mock("POST", "/chat/completions")
+        .match_header("authorization", "Bearer test")
+        .match_body(Matcher::Json(json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "What is 2 + 2?"}],
+        })))
+        .with_status(200)
+        .with_body(CHAT_TRACE)
+        .create();
+
+    let output = run(kennel(&dir)
+        .args(["What is 2 + 2?", "--trace"])
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert_eq!(
+        stdout(&output),
+        "4\ntokens: prompt=18 completion=2 total=20\n"
+    );
+
+    // The task says "timestamps masked"; the trace prints no timestamp at all,
+    // so there is nothing to mask and this comparison is exact.
+    assert_eq!(
+        stderr(&output),
+        include_str!("fixtures/trace/ask_trace.golden")
+    );
+}
+
+#[test]
+fn without_trace_stderr_stays_empty() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let mock = server
+        .mock("POST", "/chat/completions")
+        .with_status(200)
+        .with_body(CHAT_TRACE)
+        .create();
+
+    let output = run(kennel(&dir)
+        .arg("What is 2 + 2?")
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn the_trace_never_prints_the_api_key() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let mock = server
+        .mock("POST", "/chat/completions")
+        .with_status(200)
+        .with_body(CHAT_TRACE)
+        .create();
+
+    // `--trace` first also proves the flag is accepted before the words.
+    let output = run(kennel(&dir)
+        .args(["--trace", "What is 2 + 2?"])
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", SECRET)
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert!(!stdout(&output).contains(SECRET), "key leaked to stdout");
+    assert!(!stderr(&output).contains(SECRET), "key leaked to stderr");
+}
+
+#[test]
+fn a_provider_error_under_trace_reports_failed_without_the_key() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let mock = server
+        .mock("POST", "/chat/completions")
+        .with_status(401)
+        .with_body(ERROR_401)
+        .create();
+
+    let output = run(kennel(&dir)
+        .arg(PROMPT)
+        .arg("--trace")
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", SECRET)
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
+    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+
+    let stderr = stderr(&output);
+    let started = stderr
+        .find("run.started")
+        .unwrap_or_else(|| panic!("no run.started in stderr: {stderr:?}"));
+    let request = stderr
+        .find("provider.request")
+        .unwrap_or_else(|| panic!("no provider.request in stderr: {stderr:?}"));
+    let finished = stderr
+        .find("run.finished status=failed")
+        .unwrap_or_else(|| panic!("no failed run.finished in stderr: {stderr:?}"));
+    assert!(
+        started < request && request < finished,
+        "out of order: {stderr:?}"
+    );
+    assert!(!stderr.contains(SECRET), "key leaked to stderr");
+}
+
+#[test]
+fn an_absent_finish_reason_renders_unknown() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let body = r#"{"choices":[{"message":{"role":"assistant","content":"4"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+    let mock = server
+        .mock("POST", "/chat/completions")
+        .with_status(200)
+        .with_body(body)
+        .create();
+
+    let output = run(kennel(&dir)
+        .args(["What is 2 + 2?", "--trace"])
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert!(
+        stderr(&output).contains("finish=unknown"),
         "stderr: {:?}",
         stderr(&output)
     );

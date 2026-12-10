@@ -1,6 +1,6 @@
 # Kennel — Task Plan
 
-- **Status:** v0.1 in progress. T-v01-01 (binary skeleton and CI), T-v01-02 (config and secret loading), T-v01-03 (one provider call with a recorded mock) and T-v01-04 (`kennel ask`) are implemented on disk; CI has not run for T-v01-02, T-v01-03 or T-v01-04. `kennel provider check` and `kennel ask` both make one real chat call; the trace is not built. The previous tree — domain types, event schema, tool registry, the crate layout — was deleted on 2026-12-10 because it shipped before anything could run.
+- **Status:** v0.1 in progress. T-v01-01 (binary skeleton and CI), T-v01-02 (config and secret loading), T-v01-03 (one provider call with a recorded mock), T-v01-04 (`kennel ask`) and T-v01-05 (the run's trace lines) are implemented on disk; CI has not run for T-v01-02 through T-v01-05. `kennel provider check` and `kennel ask` both make one real chat call; `kennel ask --trace` writes four numbered lines to stderr, so stdout stays answer-only. The previous tree — domain types, event schema, tool registry, the crate layout — was deleted on 2026-12-10 because it shipped before anything could run.
 - **Order:** the order is the project's own. Each version is runnable on its own and depends only on the versions before it; no type, module or abstraction exists before the version that uses it. `docs/prd.md` §8 is the authority on order.
 - **What this file is:** the work breakdown. `docs/prd.md` is *what* and *why*; `docs/architecture.md` is *how*; `docs/adr/` records decisions; this file is *what to build next, in what order, and how to prove it*.
 
@@ -25,7 +25,7 @@
 - **(b) needs a configured key and must never be committed.** `KENNEL_API_KEY` comes from the environment; `.env` is gitignored; `.env.example` carries names only. Traces, events, fixtures and PR text are redacted (T-v01-02 proves it). A proof that would print a key is a failed proof.
 - **A task with no `Mock` is not mergeable**, even if its proof passed by hand. A proof cannot run in CI, so it proves the task once; the mock keeps it true.
 - **A task with no `Proof` is not done**, even if the mock passes. The mock proves the code does what the test says; the proof shows the product does what the task says.
-- The blocks below show the command and the output that must appear. T-v01-01, T-v01-02, T-v01-03 and T-v01-04 have been run; every later block describes output that does not exist yet.
+- The blocks below show the command and the output that must appear. T-v01-01 through T-v01-05 have been run; every later block describes output that does not exist yet.
 
 ## Global definition of done
 
@@ -158,7 +158,8 @@ The first runnable artifact is an API call. This version builds the smallest thi
   4
   tokens: prompt=18 completion=2 total=20
   ```
-- **Mock:** a golden file comparison with timestamps masked; asserts the four line kinds appear in order with `seq` 1–4, and that a key in the environment never appears in the trace.
+  The four lines above are the mock's values, recorded in `tests/fixtures/trace/ask_trace.golden`; a live answer and its token counts differ on every call.
+- **Mock:** an exact golden file comparison; the trace prints no timestamp, so there is nothing to mask. Asserts the four line kinds appear in order with `seq` 1–4, and that a key in the environment never appears in the trace.
 - **Done:** four ordered lines as above; golden file committed under `tests/fixtures/trace/`; stdout still parses as answer + usage with `--trace` on.
 
 ---

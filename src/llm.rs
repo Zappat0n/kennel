@@ -45,6 +45,10 @@ pub struct LlmClient {
 pub struct LlmResponse {
     pub content: String,
     pub usage: Usage,
+    /// The provider's `choices[0].finish_reason`. Absent is normal: an
+    /// OpenAI-compatible server may omit it, so `None` is not an error and the
+    /// trace renders it as `unknown`.
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -165,6 +169,8 @@ struct ChatCompletion {
 #[derive(Deserialize)]
 struct Choice {
     message: Message,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -189,21 +195,21 @@ fn parse_success(body: &str) -> Result<LlmResponse, ProviderError> {
             message: error.to_string(),
         })?;
 
-    let content = parsed
+    let choice = parsed
         .choices
         .into_iter()
         .next()
-        .map(|choice| choice.message.content)
         .ok_or_else(|| ProviderError::Malformed {
             message: "the response contains no choices".to_owned(),
         })?;
 
     Ok(LlmResponse {
-        content,
+        content: choice.message.content,
         usage: Usage {
             prompt_tokens: parsed.usage.prompt_tokens,
             completion_tokens: parsed.usage.completion_tokens,
         },
+        finish_reason: choice.finish_reason,
     })
 }
 
