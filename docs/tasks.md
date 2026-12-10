@@ -1,6 +1,6 @@
 # Kennel — Task Plan
 
-- **Status:** v0.1 in progress. T-v01-01 (binary skeleton and CI), T-v01-02 (config and secret loading) and T-v01-03 (one provider call with a recorded mock) are implemented on disk; CI has not run for T-v01-02 or T-v01-03. `kennel provider check` makes one real chat call; `kennel ask` and the trace are not built. The previous tree — domain types, event schema, tool registry, the crate layout — was deleted on 2026-12-10 because it shipped before anything could run.
+- **Status:** v0.1 in progress. T-v01-01 (binary skeleton and CI), T-v01-02 (config and secret loading), T-v01-03 (one provider call with a recorded mock) and T-v01-04 (`kennel ask`) are implemented on disk; CI has not run for T-v01-02, T-v01-03 or T-v01-04. `kennel provider check` and `kennel ask` both make one real chat call; the trace is not built. The previous tree — domain types, event schema, tool registry, the crate layout — was deleted on 2026-12-10 because it shipped before anything could run.
 - **Order:** the order is the project's own. Each version is runnable on its own and depends only on the versions before it; no type, module or abstraction exists before the version that uses it. `docs/prd.md` §8 is the authority on order.
 - **What this file is:** the work breakdown. `docs/prd.md` is *what* and *why*; `docs/architecture.md` is *how*; `docs/adr/` records decisions; this file is *what to build next, in what order, and how to prove it*.
 
@@ -25,7 +25,7 @@
 - **(b) needs a configured key and must never be committed.** `KENNEL_API_KEY` comes from the environment; `.env` is gitignored; `.env.example` carries names only. Traces, events, fixtures and PR text are redacted (T-v01-02 proves it). A proof that would print a key is a failed proof.
 - **A task with no `Mock` is not mergeable**, even if its proof passed by hand. A proof cannot run in CI, so it proves the task once; the mock keeps it true.
 - **A task with no `Proof` is not done**, even if the mock passes. The mock proves the code does what the test says; the proof shows the product does what the task says.
-- The blocks below show the command and the output that must appear. T-v01-01, T-v01-02 and T-v01-03 have been run; every later block describes output that does not exist yet.
+- The blocks below show the command and the output that must appear. T-v01-01, T-v01-02, T-v01-03 and T-v01-04 have been run; every later block describes output that does not exist yet.
 
 ## Global definition of done
 
@@ -130,15 +130,19 @@ The first runnable artifact is an API call. This version builds the smallest thi
 ### T-v01-04 — `kennel ask` with usage in the output
 
 - **Reqs:** FR-301, FR-302
-- **Do:** `kennel ask "<prompt>"`, with `--model` and `--base-url` overrides; prints the answer, then a usage line; exit 0 on success, 1 on a provider error with the classified message on stderr and no backtrace.
+- **Do:** `kennel ask "<prompt>"`, with `--model` and `--base-url` overrides; every non-flag argument is part of the prompt, so an unquoted prompt works too; prints the answer, then a usage line; exit 0 on success, 1 on a provider error with the classified message on stderr and no backtrace.
 - **Proof:**
   ```
   $ kennel ask "What is the capital of France?"
-  Paris.
-  tokens: prompt=18 completion=2 total=20
+  The capital of France is **Paris**.
+  tokens: prompt=37 completion=19 total=56
+  $ KENNEL_API_KEY=bogus kennel ask "hi"; echo "exit=$?"
+  error: authentication failed (401): {"error":{"type":"authentication_error","message":"Invalid credential"}}
+  exit=1
   ```
-- **Mock:** the stub server; asserts stdout is the answer plus one `tokens:` line and the request carried `role: user`; a 401 fixture asserts exit 1 and that stdout has no answer.
-- **Done:** the real prompt answers as above; the usage numbers equal the provider's; a provider failure prints one line and exits 1.
+  The answer and token counts above are a recorded run and vary per call. What must hold: one answer line followed by one `tokens:` line whose counts equal the provider's `usage`; and on a provider error, one `error:` line on stderr, empty stdout, exit 1.
+- **Mock:** `tests/ask.rs` against the stub server: stdout is the answer plus one `tokens:` line; the request hits `/chat/completions` with one `authorization` header and exactly one `user` message; `--model` and `--base-url` reach the request, before or after the prompt words; unquoted words join into one prompt; a trailing newline in the content is not doubled; a 401 fixture asserts exit 1, one `error:` line on stderr and empty stdout; an empty prompt and an unknown flag exit 2 with usage and make no request.
+- **Done:** the real prompt answers and its `tokens:` line matches the provider's `usage`; a provider failure prints one line and exits 1.
 
 ### T-v01-05 — The run's first trace line
 

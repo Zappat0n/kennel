@@ -14,6 +14,10 @@ enum Command {
     Usage,
     ConfigCheck(Overrides),
     ProviderCheck,
+    Ask {
+        prompt: String,
+        overrides: Overrides,
+    },
 }
 
 fn main() -> ExitCode {
@@ -27,6 +31,7 @@ fn main() -> ExitCode {
         Command::Usage => emit(io::stderr(), USAGE, ExitCode::from(2)),
         Command::ConfigCheck(overrides) => config_check(overrides),
         Command::ProviderCheck => provider_check(),
+        Command::Ask { prompt, overrides } => ask(&prompt, overrides),
     }
 }
 
@@ -38,6 +43,7 @@ fn parse(args: impl Iterator<Item = String>) -> Command {
         Some("--help" | "-h") if args.len() == 1 => Command::Help,
         Some("config") => parse_config(&args[1..]),
         Some("provider") => parse_provider(&args[1..]),
+        Some("ask") => parse_ask(&args[1..]),
         _ => Command::Usage,
     }
 }
@@ -72,6 +78,40 @@ fn parse_provider(args: &[String]) -> Command {
         [subcommand] if subcommand == "check" => Command::ProviderCheck,
         _ => Command::Usage,
     }
+}
+
+/// Every non-flag argument is part of the prompt, so an unquoted prompt works
+/// as well as a quoted one. Flags may sit on either side of the words; the
+/// `--flag=value` form is deliberately absent, matching `config check`.
+fn parse_ask(args: &[String]) -> Command {
+    let mut overrides = Overrides::default();
+    let mut words: Vec<&str> = Vec::new();
+    let mut rest = args.iter();
+
+    while let Some(arg) = rest.next() {
+        let slot = match arg.as_str() {
+            "--model" => &mut overrides.model,
+            "--base-url" => &mut overrides.base_url,
+            other if other.starts_with('-') => return Command::Usage,
+            other => {
+                words.push(other);
+                continue;
+            }
+        };
+
+        match rest.next() {
+            Some(value) => *slot = Some(value.clone()),
+            None => return Command::Usage,
+        }
+    }
+
+    let prompt = words.join(" ");
+
+    if prompt.trim().is_empty() {
+        return Command::Usage;
+    }
+
+    Command::Ask { prompt, overrides }
 }
 
 fn config_check(overrides: Overrides) -> ExitCode {
@@ -109,6 +149,33 @@ fn provider_check() -> ExitCode {
     let report = format!(
         "model={} status=ok prompt_tokens={} completion_tokens={} latency_ms={latency_ms}",
         config.model, response.usage.prompt_tokens, response.usage.completion_tokens
+    );
+
+    emit(io::stdout(), &report, ExitCode::SUCCESS)
+}
+
+fn ask(prompt: &str, overrides: Overrides) -> ExitCode {
+    let config = match config::resolve(overrides) {
+        Ok(config) => config,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(2)),
+    };
+
+    let client = match LlmClient::new(&config) {
+        Ok(client) => client,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    let response = match client.chat(prompt) {
+        Ok(response) => response,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    let total = response.usage.prompt_tokens + response.usage.completion_tokens;
+    let report = format!(
+        "{}\ntokens: prompt={} completion={} total={total}",
+        response.content.trim_end_matches('\n'),
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
     );
 
     emit(io::stdout(), &report, ExitCode::SUCCESS)
