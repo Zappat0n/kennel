@@ -19,3 +19,8 @@ target/
 *.sqlite-*
 .source/
 .DS_Store
+
+# Local configuration. `kennel.toml` may hold the API key and `.env` does
+# hold it; FR-305 forbids a secret in the repository.
+/kennel.toml
+.env

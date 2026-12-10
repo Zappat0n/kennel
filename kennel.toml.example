@@ -1,0 +1,8 @@
+# Copy to `kennel.toml` and uncomment the lines you need. `kennel.toml` is
+# gitignored: it may hold the API key (FR-305). Precedence per field is
+# flag > environment > this file > default.
+
+[provider]
+# api_key = "sk-…"
+# base_url = "https://api.openai.com/v1"
+# model = "gpt-4.1-mini"
