@@ -1,5 +1,9 @@
+mod config;
+
 use std::io::{self, Write};
 use std::process::ExitCode;
+
+use config::Overrides;
 
 const USAGE: &str = "Usage: kennel [OPTIONS]";
 
@@ -7,6 +11,7 @@ enum Command {
     Version,
     Help,
     Usage,
+    ConfigCheck(Overrides),
 }
 
 fn main() -> ExitCode {
@@ -18,17 +23,57 @@ fn main() -> ExitCode {
         ),
         Command::Help => emit(io::stdout(), USAGE, ExitCode::SUCCESS),
         Command::Usage => emit(io::stderr(), USAGE, ExitCode::from(2)),
+        Command::ConfigCheck(overrides) => config_check(overrides),
     }
 }
 
-fn parse(mut args: impl Iterator<Item = String>) -> Command {
-    let first = args.next();
-    let rest = args.next();
+fn parse(args: impl Iterator<Item = String>) -> Command {
+    let args: Vec<String> = args.collect();
 
-    match (first.as_deref(), rest) {
-        (Some("--version" | "-V"), None) => Command::Version,
-        (Some("--help" | "-h"), None) => Command::Help,
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") if args.len() == 1 => Command::Version,
+        Some("--help" | "-h") if args.len() == 1 => Command::Help,
+        Some("config") => parse_config(&args[1..]),
         _ => Command::Usage,
+    }
+}
+
+fn parse_config(args: &[String]) -> Command {
+    if args.first().map(String::as_str) != Some("check") {
+        return Command::Usage;
+    }
+
+    let mut overrides = Overrides::default();
+    let mut rest = args[1..].iter();
+
+    while let Some(flag) = rest.next() {
+        let slot = match flag.as_str() {
+            "--api-key" => &mut overrides.api_key,
+            "--base-url" => &mut overrides.base_url,
+            "--model" => &mut overrides.model,
+            _ => return Command::Usage,
+        };
+
+        match rest.next() {
+            Some(value) => *slot = Some(value.clone()),
+            None => return Command::Usage,
+        }
+    }
+
+    Command::ConfigCheck(overrides)
+}
+
+fn config_check(overrides: Overrides) -> ExitCode {
+    match config::resolve(overrides) {
+        Ok(config) => {
+            let report = format!(
+                "base_url  {}\nmodel     {}\napi_key   set (redacted)\nsource    {}",
+                config.base_url, config.model, config.api_key_source
+            );
+
+            emit(io::stdout(), &report, ExitCode::SUCCESS)
+        }
+        Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(2)),
     }
 }
 
