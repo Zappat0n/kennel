@@ -281,15 +281,21 @@ fn tool_run(name: &str, args: &str) -> ExitCode {
     }
 }
 
-/// One line per callable tool, two spaces between name and description. An
-/// empty registry writes nothing at all, so `emit`'s newline is not spent on a
-/// blank line the proof does not have.
+/// One line per callable tool, names padded to the longest name plus two
+/// spaces so the descriptions line up. An empty registry writes nothing at
+/// all, so `emit`'s newline is not spent on a blank line the proof does not
+/// have.
 fn tools_list() -> ExitCode {
     let registry = tools::registry();
-    let lines: Vec<String> = registry
-        .list()
-        .into_iter()
-        .map(|(name, description)| format!("{name}  {description}"))
+    let listed = registry.list();
+    let width = listed
+        .iter()
+        .map(|(name, _)| name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let lines: Vec<String> = listed
+        .iter()
+        .map(|(name, description)| format!("{name:<width$}  {description}"))
         .collect();
 
     if lines.is_empty() {

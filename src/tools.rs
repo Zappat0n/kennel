@@ -1,13 +1,17 @@
 //! The tools built into v0.2, behind one registry.
 //!
 //! [`registry`] is the only construction path: the CLI and, from T-v02-03, the
-//! agent loop resolve every name through [`ToolRegistry::get`]. One built-in
-//! tool today; the network and time tools join at T-v02-05.
+//! agent loop resolve every name through [`ToolRegistry::get`]. Three built-in
+//! tools: the calculator, `http_fetch` and `current_time`.
 
 pub mod calculator;
+pub mod current_time;
+pub mod http_fetch;
 
 use crate::registry::ToolRegistry;
 use crate::tools::calculator::Calculator;
+use crate::tools::current_time::CurrentTime;
+use crate::tools::http_fetch::HttpFetch;
 
 pub fn registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
@@ -17,6 +21,12 @@ pub fn registry() -> ToolRegistry {
     registry
         .register(Box::new(Calculator))
         .expect("the built-in calculator registers once");
+    registry
+        .register(Box::new(CurrentTime))
+        .expect("the built-in current_time registers once");
+    registry
+        .register(Box::new(HttpFetch))
+        .expect("the built-in http_fetch registers once");
 
     registry
 }
