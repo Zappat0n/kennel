@@ -174,10 +174,13 @@ No variant is introduced between v0.3 and v0.5. Anything after that is owned by 
 
 One step appends the agent's response event and, when it requested tools, a second agent-authored event carrying the results. A response is therefore not its own variant: it is an agent-authored event with a `Message` and its `ToolCall`s. The request itself is derived from the log, not stored (T-v05-01, principle 3); the step and the final result are derived too (see §5).
 
+On the wire one assistant message carries the text **and** its tool calls together; `instructions` are the single system message and each `ToolResult` is a `tool`-role message keyed by `tool_call_id` (T-v03-03). `tools` is always present, `[]` included.
+
 Rules:
 
 - **Append-only.** In memory there is no update, no removal and no mutable accessor: `ExecutionContext::events` hands out `&[Event]`. In the store there is no `UPDATE`, no `DELETE` except the retention archive (T-v10-01).
 - **No content ever carries a secret** (FR-305): no API key, no authorization header, no decrypted provider credential. The redaction layer (T-v01-02) is the backstop, not the design.
+- **Unparseable tool arguments are kept, not dropped.** A `ToolCall` whose `arguments` did not parse — or parsed to something other than an object — stores the raw string. The loop echoes it back verbatim in the assistant turn and answers it with an error `ToolResult` (`invalid arguments: …`) without invoking the tool, so the model can correct itself (T-v03-03).
 - **Heartbeats are not events.** They write `runs.heartbeat_at` (FR-209). An idle run must not grow the log.
 - **The `ContentItem` enum is closed at v0.3.** An unknown `type` is a parse error, not an "unknown event" row. Forward compatibility is a v0.8 store decision (T-v08-04); nothing at v0.3 promises that a future reader can read today's rows, or the reverse.
 - **Terminal status is run state, not v0.3 content.** The status vocabulary is `succeeded`, `failed`, `cancelled`, `budget_exceeded`, `timed_out`, `max_steps` (FR-203); there is no `run.succeeded` / `run.failed` content variant. At v0.3 the outcome is the CLI's printed result and exit code, and the store records the terminal status at v0.8 (T-v08-04).

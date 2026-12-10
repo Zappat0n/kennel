@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::Config;
+use crate::context::{ContentItem, MessageRole};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const SESSION_HEADER: &str = "x-opencode-session";
@@ -38,24 +39,19 @@ fn session_id() -> &'static str {
 /// One `/chat/completions` request.
 ///
 /// The model travels with the request rather than with the client so a caller
-/// can vary it per call. `tools` is omitted from the wire body when empty, so a
-/// request with no tools stays byte-identical to v0.1's.
+/// can vary it per call. `tools` is always present — `"tools":[]` is how a
+/// caller says "no tools", and the echo proof asserts the field exists — and
+/// `tool_choice` is omitted unless the caller set one.
+///
+/// This is the wire shape only; [`crate::request::LlmRequest`] is what a run
+/// builds and renders onto it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<Message>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<Value>,
-}
-
-impl ChatRequest {
-    pub fn new(model: impl Into<String>, messages: Vec<Message>) -> Self {
-        ChatRequest {
-            model: model.into(),
-            messages,
-            tools: Vec::new(),
-        }
-    }
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<crate::request::ToolChoice>,
 }
 
 /// One wire message. Fields that are `None` are omitted, never sent as `null`:
@@ -70,39 +66,6 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
-}
-
-impl Message {
-    pub fn user(text: impl Into<String>) -> Self {
-        Message {
-            role: "user".to_owned(),
-            content: Some(text.into()),
-            tool_calls: None,
-            tool_call_id: None,
-        }
-    }
-
-    /// The assistant turn that carried the calls. v0.2 keeps no assistant text
-    /// alongside them because the loop only ever appends the call-bearing turn.
-    pub fn assistant_with_calls(calls: Vec<ToolCall>) -> Self {
-        Message {
-            role: "assistant".to_owned(),
-            content: None,
-            tool_calls: Some(calls),
-            tool_call_id: None,
-        }
-    }
-
-    /// The result of one call, keyed to the id the assistant invented. A
-    /// provider rejects a `tool` message that does not answer a known id.
-    pub fn tool_result(id: impl Into<String>, content: impl Into<String>) -> Self {
-        Message {
-            role: "tool".to_owned(),
-            content: Some(content.into()),
-            tool_calls: None,
-            tool_call_id: Some(id.into()),
-        }
-    }
 }
 
 /// A call the model asked for. `type` is always `"function"` today; the field is
@@ -131,19 +94,35 @@ pub struct LlmClient {
     base_url: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// One provider call's outcome, as a value rather than a `Result`.
+///
+/// A transport, HTTP, parse or classification failure is `error: Some(...)` with
+/// an empty `content` and zero `usage`; a success is `error: None`. The caller
+/// decides what to do — the CLI prints the error and exits 1 — so a provider
+/// failure can never unwind the loop.
+#[derive(Debug, PartialEq)]
 pub struct LlmResponse {
-    /// Empty when the provider sent `null`, which is what a pure tool-call turn
-    /// does. Never `None`: callers should test emptiness, not shape.
-    pub content: String,
+    /// The assistant turn: its text as `Message{role: Assistant}` (omitted when
+    /// empty) followed by one `ToolCall` per call it requested.
+    pub content: Vec<ContentItem>,
     pub usage: Usage,
     /// The provider's `choices[0].finish_reason`. Absent is normal: an
     /// OpenAI-compatible server may omit it, so `None` is not an error and the
     /// trace renders it as `unknown`.
     pub finish_reason: Option<String>,
-    /// Empty when the model answered in text. A non-empty list means the model
-    /// wants a tool run before it will answer.
-    pub tool_calls: Vec<ToolCall>,
+    pub error: Option<ProviderError>,
+}
+
+impl LlmResponse {
+    /// The one failure shape: no content, zero usage, the error carried.
+    pub fn failed(error: ProviderError) -> Self {
+        LlmResponse {
+            content: Vec::new(),
+            usage: Usage::default(),
+            finish_reason: None,
+            error: Some(error),
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -225,25 +204,33 @@ impl LlmClient {
 
     /// Sends one complete request. The caller owns the message list, so the
     /// client keeps no conversation state between calls.
-    pub fn chat(&self, request: &ChatRequest) -> Result<LlmResponse, ProviderError> {
+    ///
+    /// Failure is a value in the returned [`LlmResponse`], never an `Err`: a
+    /// caller that wants to report the failure reads `response.error`.
+    pub fn chat(&self, request: &ChatRequest) -> LlmResponse {
         let url = format!("{}/chat/completions", self.base_url);
 
-        let response = self
-            .client
-            .post(&url)
-            .json(request)
-            .send()
-            .map_err(|error| ProviderError::Network {
-                message: error.to_string(),
-            })?;
+        let response = match self.client.post(&url).json(request).send() {
+            Ok(response) => response,
+            Err(error) => {
+                return LlmResponse::failed(ProviderError::Network {
+                    message: error.to_string(),
+                });
+            }
+        };
 
         let status = response.status().as_u16();
-        let body = response.text().map_err(|error| ProviderError::Network {
-            message: error.to_string(),
-        })?;
+        let body = match response.text() {
+            Ok(body) => body,
+            Err(error) => {
+                return LlmResponse::failed(ProviderError::Network {
+                    message: error.to_string(),
+                });
+            }
+        };
 
         if !(200..300).contains(&status) {
-            return Err(classify(status, &body));
+            return LlmResponse::failed(classify(status, &body));
         }
 
         parse_success(&body)
@@ -286,34 +273,66 @@ struct WireUsage {
     completion_tokens: u32,
 }
 
-fn parse_success(body: &str) -> Result<LlmResponse, ProviderError> {
-    let parsed: ChatCompletion =
-        serde_json::from_str(body).map_err(|error| ProviderError::Malformed {
-            message: error.to_string(),
-        })?;
+fn parse_success(body: &str) -> LlmResponse {
+    let parsed: ChatCompletion = match serde_json::from_str(body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return LlmResponse::failed(ProviderError::Malformed {
+                message: error.to_string(),
+            });
+        }
+    };
 
-    let choice = parsed
-        .choices
-        .into_iter()
-        .next()
-        .ok_or_else(|| ProviderError::Malformed {
+    let Some(choice) = parsed.choices.into_iter().next() else {
+        return LlmResponse::failed(ProviderError::Malformed {
             message: "the response contains no choices".to_owned(),
-        })?;
+        });
+    };
 
     let WireMessage {
         content,
         tool_calls,
     } = choice.message;
 
-    Ok(LlmResponse {
-        content: content.unwrap_or_default(),
+    let mut items = Vec::new();
+
+    if let Some(text) = content
+        && !text.is_empty()
+    {
+        items.push(ContentItem::Message {
+            role: MessageRole::Assistant,
+            content: text,
+        });
+    }
+
+    for call in tool_calls {
+        // A parsed object is a usable call. Anything else — invalid JSON, an
+        // array, a number — is kept as the raw string it arrived as: the
+        // provider still made this call, so it must be echoed back verbatim,
+        // and the loop answers it with an error observation instead of running
+        // a tool on garbage. A string here means "unparseable arguments".
+        let raw = call.function.arguments;
+        let arguments = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| Value::String(raw));
+
+        items.push(ContentItem::ToolCall {
+            tool_call_id: call.id,
+            name: call.function.name,
+            arguments,
+        });
+    }
+
+    LlmResponse {
+        content: items,
         usage: Usage {
             prompt_tokens: parsed.usage.prompt_tokens,
             completion_tokens: parsed.usage.completion_tokens,
         },
         finish_reason: choice.finish_reason,
-        tool_calls,
-    })
+        error: None,
+    }
 }
 
 fn classify(status: u16, body: &str) -> ProviderError {

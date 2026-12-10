@@ -537,6 +537,72 @@ fn a_failing_tool_is_an_observation_the_model_receives() {
     );
 }
 
+/// A call with unparseable arguments is answered with an error observation, not
+/// a run failure: the assistant turn is echoed with its raw arguments, the tool
+/// never runs, and the model gets a chance to correct itself.
+#[test]
+fn invalid_tool_arguments_are_an_error_observation_and_the_run_continues() {
+    let dir = workspace();
+    let mut server = Server::new();
+
+    const RAW: &str = "{not json";
+    let detail = serde_json::from_str::<Value>(RAW)
+        .expect_err("the fixture raw must not parse")
+        .to_string();
+    let observation = format!("invalid arguments: {detail}");
+    assert!(observation.starts_with("invalid arguments:"));
+
+    let invalid_call = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"calculator","arguments":"{not json"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":5}}"#;
+    let answer = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"The arguments were not JSON; please retry."},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":7}}"#;
+
+    let first = request_body(json!([{"role": "user", "content": PROMPT}]));
+    let second = request_body(json!([
+        {"role": "user", "content": PROMPT},
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "calculator", "arguments": RAW},
+            }],
+        },
+        {"role": "tool", "content": observation, "tool_call_id": "call_1"},
+    ]));
+
+    let first_mock = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::Json(first))
+        .expect(1)
+        .with_status(200)
+        .with_body(invalid_call)
+        .create();
+    let second_mock = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::Json(second))
+        .expect(1)
+        .with_status(200)
+        .with_body(answer)
+        .create();
+
+    let output = run(kennel(&dir)
+        .arg(PROMPT)
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    first_mock.assert();
+    second_mock.assert();
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert_eq!(
+        stdout(&output),
+        "The arguments were not JSON; please retry.\ntokens: prompt=130 completion=12 total=142\n"
+    );
+    assert_eq!(
+        stderr(&output),
+        format!("[tool] calculator {RAW} -> error: invalid arguments: {detail}\n")
+    );
+}
+
 #[test]
 fn the_loop_stops_at_eight_provider_calls() {
     let dir = workspace();
