@@ -7,7 +7,7 @@
 use std::process::{Command, Output};
 
 use kennel::config::{Config, ENV_API_KEY, Source};
-use kennel::llm::{LlmClient, ProviderError};
+use kennel::llm::{ChatRequest, LlmClient, Message, ProviderError};
 use mockito::{Matcher, Server};
 use serde_json::json;
 use tempfile::TempDir;
@@ -26,6 +26,10 @@ fn config(base_url: String) -> Config {
         api_key: "test".to_owned(),
         api_key_source: Source::Env(ENV_API_KEY),
     }
+}
+
+fn request() -> ChatRequest {
+    ChatRequest::new("test-model", vec![Message::user(PROMPT)])
 }
 
 fn chat_mock(server: &mut Server) -> mockito::Mock {
@@ -56,12 +60,83 @@ fn chat_returns_content_and_usage_from_the_gateway_shape() {
     let mock = chat_mock(&mut server);
     let client = LlmClient::new(&config(server.url())).expect("client");
 
-    let response = client.chat(PROMPT).expect("chat");
+    let response = client.chat(&request()).expect("chat");
 
     mock.assert();
     assert_eq!(response.content, "ok");
     assert_eq!(response.usage.prompt_tokens, 37);
     assert_eq!(response.usage.completion_tokens, 10);
+}
+
+#[test]
+fn a_tool_call_turn_parses_with_a_null_content() {
+    let mut server = Server::new();
+    let body = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"1+1\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":200,"completion_tokens":10}}"#;
+    let mock = server
+        .mock("POST", "/chat/completions")
+        .with_status(200)
+        .with_body(body)
+        .create();
+    let client = LlmClient::new(&config(server.url())).expect("client");
+
+    let response = client.chat(&request()).expect("chat");
+
+    mock.assert();
+    assert_eq!(response.content, "");
+    assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(response.tool_calls.len(), 1);
+
+    let call = &response.tool_calls[0];
+    assert_eq!(call.id, "call_1");
+    assert_eq!(call.kind, "function");
+    assert_eq!(call.function.name, "calculator");
+    assert_eq!(call.function.arguments, r#"{"expression":"1+1"}"#);
+}
+
+#[test]
+fn request_messages_never_carry_a_null_and_empty_tools_are_omitted() {
+    let bare = ChatRequest::new("m", vec![Message::user("ping")]);
+
+    assert_eq!(
+        serde_json::to_value(&bare).expect("serializes"),
+        json!({"model": "m", "messages": [{"role": "user", "content": "ping"}]})
+    );
+
+    let call = kennel::llm::ToolCall {
+        id: "call_1".to_owned(),
+        kind: "function".to_owned(),
+        function: kennel::llm::FunctionCall {
+            name: "calculator".to_owned(),
+            arguments: r#"{"expression":"1+1"}"#.to_owned(),
+        },
+    };
+    let follow_up = ChatRequest::new(
+        "m",
+        vec![
+            Message::user("ping"),
+            Message::assistant_with_calls(vec![call]),
+            Message::tool_result("call_1", "2"),
+        ],
+    );
+
+    assert_eq!(
+        serde_json::to_value(&follow_up).expect("serializes"),
+        json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "ping"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "calculator", "arguments": "{\"expression\":\"1+1\"}"},
+                    }],
+                },
+                {"role": "tool", "content": "2", "tool_call_id": "call_1"},
+            ],
+        })
+    );
 }
 
 #[test]
@@ -74,7 +149,7 @@ fn a_trailing_slash_and_the_v1_suffix_are_preserved() {
         .create();
     let client = LlmClient::new(&config(format!("{}/v1/", server.url()))).expect("client");
 
-    client.chat(PROMPT).expect("chat");
+    client.chat(&request()).expect("chat");
 
     mock.assert();
 }
@@ -89,7 +164,7 @@ fn a_401_is_an_auth_error() {
         .create();
     let client = LlmClient::new(&config(server.url())).expect("client");
 
-    let error = client.chat(PROMPT).expect_err("401 must fail");
+    let error = client.chat(&request()).expect_err("401 must fail");
 
     assert!(matches!(error, ProviderError::Auth { status: 401, .. }));
     assert!(error.to_string().contains("authentication"));
@@ -106,7 +181,7 @@ fn a_429_is_a_rate_limit_error() {
         .create();
     let client = LlmClient::new(&config(server.url())).expect("client");
 
-    let error = client.chat(PROMPT).expect_err("429 must fail");
+    let error = client.chat(&request()).expect_err("429 must fail");
 
     assert!(matches!(
         error,
@@ -125,7 +200,7 @@ fn a_400_about_context_is_a_context_length_error() {
         .create();
     let client = LlmClient::new(&config(server.url())).expect("client");
 
-    let error = client.chat(PROMPT).expect_err("400 must fail");
+    let error = client.chat(&request()).expect_err("400 must fail");
 
     assert!(matches!(
         error,
@@ -144,7 +219,7 @@ fn a_body_that_is_not_json_is_malformed() {
         .create();
     let client = LlmClient::new(&config(server.url())).expect("client");
 
-    let error = client.chat(PROMPT).expect_err("bad JSON must fail");
+    let error = client.chat(&request()).expect_err("bad JSON must fail");
 
     assert!(matches!(error, ProviderError::Malformed { .. }));
 }
@@ -159,7 +234,7 @@ fn a_response_without_choices_is_malformed() {
         .create();
     let client = LlmClient::new(&config(server.url())).expect("client");
 
-    let error = client.chat(PROMPT).expect_err("no choices must fail");
+    let error = client.chat(&request()).expect_err("no choices must fail");
 
     assert!(matches!(error, ProviderError::Malformed { .. }));
 }
@@ -168,7 +243,9 @@ fn a_response_without_choices_is_malformed() {
 fn a_refused_connection_is_a_network_error() {
     let client = LlmClient::new(&config("http://127.0.0.1:1".to_owned())).expect("client");
 
-    let error = client.chat(PROMPT).expect_err("unreachable host must fail");
+    let error = client
+        .chat(&request())
+        .expect_err("unreachable host must fail");
 
     assert!(matches!(error, ProviderError::Network { .. }));
 }
@@ -184,7 +261,7 @@ fn an_unknown_status_is_reported_with_a_truncated_body() {
         .create();
     let client = LlmClient::new(&config(server.url())).expect("client");
 
-    let error = client.chat(PROMPT).expect_err("500 must fail");
+    let error = client.chat(&request()).expect_err("500 must fail");
 
     assert!(matches!(error, ProviderError::Status { status: 500, .. }));
     let body = match &error {

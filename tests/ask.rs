@@ -6,13 +6,19 @@
 use std::process::{Command, Output};
 
 use mockito::{Matcher, Server};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const PROMPT: &str = "What is the capital of France?";
 const CHAT_PARIS: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"Paris."},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"completion_tokens":2,"total_tokens":20,"cost":0,"opencode":{"billing_source":"go"}}}"#;
 /// The golden trace's response: content `4`, usage 18/2, `finish_reason=stop`.
 const CHAT_TRACE: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"4"},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"completion_tokens":2,"total_tokens":20}}"#;
+/// The calculator call both tool-round-trip tests start from.
+const TOOL_ARGUMENTS: &str = r#"{"expression":"1234*5678"}"#;
+/// A tool-call turn: `content` is null, so the loop must not treat it as an answer.
+const CHAT_TOOL_CALL: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"1234*5678\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":200,"completion_tokens":10,"total_tokens":210}}"#;
+/// The answer after the tool ran, usage 14/21.
+const CHAT_TOOL_ANSWER: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"7006652"},"finish_reason":"stop"}],"usage":{"prompt_tokens":14,"completion_tokens":21,"total_tokens":35}}"#;
 const ERROR_401: &str = include_str!("fixtures/openai/error_401.json");
 const SECRET: &str = "sk-trace-DO-NOT-PRINT";
 
@@ -43,11 +49,25 @@ fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).expect("stderr is not UTF-8")
 }
 
+/// The exact body `kennel ask` sends with a given message list.
+///
+/// `tools` comes from the live registry, so the assertion cannot drift from the
+/// definition the binary actually sends.
+fn request_body(messages: Value) -> Value {
+    json!({
+        "model": "test-model",
+        "messages": messages,
+        "tools": kennel::tools::registry().definitions(),
+    })
+}
+
 fn chat_mock(server: &mut Server, model: &str, content: &str) -> mockito::Mock {
     server
         .mock("POST", "/chat/completions")
         .match_header("authorization", "Bearer test")
-        .match_body(Matcher::Json(json!({
+        // A subset: every `ask` request now carries the calculator's
+        // definition in `tools`, and this helper is about the message list.
+        .match_body(Matcher::PartialJson(json!({
             "model": model,
             "messages": [{"role": "user", "content": content}],
         })))
@@ -270,7 +290,7 @@ fn trace_is_four_contiguous_lines_on_stderr_and_stdout_is_unchanged() {
     let mock = server
         .mock("POST", "/chat/completions")
         .match_header("authorization", "Bearer test")
-        .match_body(Matcher::Json(json!({
+        .match_body(Matcher::PartialJson(json!({
             "model": "test-model",
             "messages": [{"role": "user", "content": "What is 2 + 2?"}],
         })))
@@ -404,5 +424,151 @@ fn an_absent_finish_reason_renders_unknown() {
         stderr(&output).contains("finish=unknown"),
         "stderr: {:?}",
         stderr(&output)
+    );
+}
+
+#[test]
+fn a_tool_call_round_trip_prints_the_call_and_sums_both_replies() {
+    let dir = workspace();
+    let mut server = Server::new();
+
+    let first = request_body(json!([{"role": "user", "content": PROMPT}]));
+    let second = request_body(json!([
+        {"role": "user", "content": PROMPT},
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "calculator", "arguments": TOOL_ARGUMENTS},
+            }],
+        },
+        {"role": "tool", "content": "7006652", "tool_call_id": "call_1"},
+    ]));
+
+    let first_mock = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::Json(first))
+        .expect(1)
+        .with_status(200)
+        .with_body(CHAT_TOOL_CALL)
+        .create();
+    let second_mock = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::Json(second))
+        .expect(1)
+        .with_status(200)
+        .with_body(CHAT_TOOL_ANSWER)
+        .create();
+
+    let output = run(kennel(&dir)
+        .arg(PROMPT)
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    first_mock.assert();
+    second_mock.assert();
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert_eq!(
+        stdout(&output),
+        "7006652\ntokens: prompt=214 completion=31 total=245\n"
+    );
+    assert_eq!(
+        stderr(&output),
+        format!("[tool] calculator {TOOL_ARGUMENTS} -> 7006652\n")
+    );
+}
+
+#[test]
+fn a_failing_tool_is_an_observation_the_model_receives() {
+    let dir = workspace();
+    let mut server = Server::new();
+
+    let divide = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"1/0\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":5}}"#;
+    let answer = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"I cannot divide by zero."},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":7}}"#;
+
+    let first = request_body(json!([{"role": "user", "content": PROMPT}]));
+    let second = request_body(json!([
+        {"role": "user", "content": PROMPT},
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "calculator", "arguments": r#"{"expression":"1/0"}"#},
+            }],
+        },
+        {"role": "tool", "content": "error: division by zero", "tool_call_id": "call_1"},
+    ]));
+
+    let first_mock = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::Json(first))
+        .expect(1)
+        .with_status(200)
+        .with_body(divide)
+        .create();
+    let second_mock = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::Json(second))
+        .expect(1)
+        .with_status(200)
+        .with_body(answer)
+        .create();
+
+    let output = run(kennel(&dir)
+        .arg(PROMPT)
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    first_mock.assert();
+    second_mock.assert();
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert_eq!(
+        stdout(&output),
+        "I cannot divide by zero.\ntokens: prompt=130 completion=12 total=142\n"
+    );
+    assert!(
+        stderr(&output).contains("-> error: division by zero"),
+        "stderr: {:?}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn the_loop_stops_at_eight_provider_calls() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let mock = server
+        .mock("POST", "/chat/completions")
+        .expect(8)
+        .with_status(200)
+        .with_body(CHAT_TOOL_CALL)
+        .create();
+
+    let output = run(kennel(&dir)
+        .arg(PROMPT)
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
+    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("error: tool loop did not finish within 8 steps"),
+        "stderr: {stderr:?}"
+    );
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("[tool] "))
+            .count(),
+        8,
+        "stderr: {stderr:?}"
     );
 }

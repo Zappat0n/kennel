@@ -3,7 +3,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use kennel::config::{self, Overrides};
-use kennel::llm::LlmClient;
+use kennel::llm::{ChatRequest, LlmClient, Message, ToolCall, Usage};
+use kennel::registry::ToolRegistry;
+use kennel::tool::ToolError;
 use kennel::tools;
 use kennel::trace::Trace;
 use serde_json::Value;
@@ -11,9 +13,10 @@ use serde_json::Value;
 const USAGE: &str = "Usage: kennel [OPTIONS]";
 const CHECK_PROMPT: &str = "Reply with the single word: ok";
 
-/// `LlmClient::chat` sends exactly one user message in v0.1; the trace reports
-/// the number actually sent, not a guess about the loop that arrives at v0.3.
-const MESSAGES_SENT: usize = 1;
+/// A run may ask the provider at most this many times. A model that keeps
+/// calling tools without answering is stopped here rather than looping forever;
+/// the cap becomes `--max-steps` at v0.3 (T-v03-05).
+const MAX_STEPS: usize = 8;
 
 enum Command {
     Version,
@@ -251,7 +254,8 @@ fn provider_check() -> ExitCode {
     };
 
     let started = Instant::now();
-    let response = match client.chat(CHECK_PROMPT) {
+    let request = ChatRequest::new(config.model.clone(), vec![Message::user(CHECK_PROMPT)]);
+    let response = match client.chat(&request) {
         Ok(response) => response,
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     };
@@ -265,6 +269,13 @@ fn provider_check() -> ExitCode {
     emit(io::stdout(), &report, ExitCode::SUCCESS)
 }
 
+/// The bounded tool loop.
+///
+/// One request carries the whole message list and the tool definitions. A
+/// response with no tool calls and text is the answer; a response with calls is
+/// executed, appended as an assistant turn plus one `tool` turn per call, and
+/// sent again. A failed call is an observation the model may recover from, so
+/// only a provider failure or the step cap ends the run early.
 fn ask(prompt: &str, overrides: Overrides, traced: bool) -> ExitCode {
     let config = match config::resolve(overrides) {
         Ok(config) => config,
@@ -283,42 +294,121 @@ fn ask(prompt: &str, overrides: Overrides, traced: bool) -> ExitCode {
         }
     };
 
-    trace_line(
-        &mut trace,
-        "provider.request",
-        &format!("model={} messages={MESSAGES_SENT}", config.model),
-    );
+    let registry = tools::registry();
+    let definitions = registry.definitions();
+    let mut messages = vec![Message::user(prompt)];
+    let mut usage = Usage::default();
 
-    let response = match client.chat(prompt) {
-        Ok(response) => response,
-        Err(error) => {
-            trace_line(&mut trace, "run.finished", "status=failed");
-            return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
+    for _ in 0..MAX_STEPS {
+        trace_line(
+            &mut trace,
+            "provider.request",
+            &format!("model={} messages={}", config.model, messages.len()),
+        );
+
+        let request = ChatRequest {
+            model: config.model.clone(),
+            messages: messages.clone(),
+            tools: definitions.clone(),
+        };
+
+        let response = match client.chat(&request) {
+            Ok(response) => response,
+            Err(error) => {
+                trace_line(&mut trace, "run.finished", "status=failed");
+                return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
+            }
+        };
+
+        // The run's totals span every request, so the printed line is the sum
+        // for the run and not just the last call's usage.
+        usage.prompt_tokens += response.usage.prompt_tokens;
+        usage.completion_tokens += response.usage.completion_tokens;
+
+        trace_line(
+            &mut trace,
+            "provider.response",
+            &format!(
+                "tokens={}/{} finish={}",
+                response.usage.prompt_tokens,
+                response.usage.completion_tokens,
+                response.finish_reason.as_deref().unwrap_or("unknown"),
+            ),
+        );
+
+        if response.tool_calls.is_empty() {
+            // No calls but no text either: there is nothing to print, so ask
+            // again rather than treating an empty string as the answer. The
+            // step cap still bounds the run.
+            if response.content.is_empty() {
+                continue;
+            }
+
+            trace_line(&mut trace, "run.finished", "status=ok");
+
+            let total = usage.prompt_tokens + usage.completion_tokens;
+            let report = format!(
+                "{}\ntokens: prompt={} completion={} total={total}",
+                response.content.trim_end_matches('\n'),
+                usage.prompt_tokens,
+                usage.completion_tokens,
+            );
+
+            return emit(io::stdout(), &report, ExitCode::SUCCESS);
         }
+
+        let calls = response.tool_calls;
+        messages.push(Message::assistant_with_calls(calls.clone()));
+
+        for call in calls {
+            let (arguments, result) = execute(&registry, &call);
+
+            // The call and its outcome are one line each on stderr, so stdout
+            // stays the answer and its usage. A broken stderr does not fail the
+            // run, matching the trace.
+            let _ = writeln!(
+                io::stderr(),
+                "[tool] {} {arguments} -> {result}",
+                call.function.name
+            );
+
+            messages.push(Message::tool_result(call.id, result));
+        }
+    }
+
+    trace_line(&mut trace, "run.finished", "status=failed");
+
+    emit(
+        io::stderr(),
+        &format!("error: tool loop did not finish within {MAX_STEPS} steps"),
+        ExitCode::from(1),
+    )
+}
+
+/// Runs one call through the registry and returns the arguments as displayed
+/// plus the result text or `error: <message>`.
+///
+/// `arguments` is a JSON document the provider never parses. Invalid JSON is a
+/// failure for this call only: the model receives the error and may correct it.
+/// A valid document is re-serialized compactly so the `[tool]` line stays one
+/// line even when the model sent whitespace.
+fn execute(registry: &ToolRegistry, call: &ToolCall) -> (String, String) {
+    let (arguments, outcome) = match serde_json::from_str::<Value>(&call.function.arguments) {
+        Ok(args) => (args.to_string(), registry.run(&call.function.name, &args)),
+        Err(error) => (
+            call.function.arguments.clone(),
+            Err(ToolError::InvalidArguments {
+                message: error.to_string(),
+            }),
+        ),
     };
 
-    trace_line(
-        &mut trace,
-        "provider.response",
-        &format!(
-            "tokens={}/{} finish={}",
-            response.usage.prompt_tokens,
-            response.usage.completion_tokens,
-            response.finish_reason.as_deref().unwrap_or("unknown"),
-        ),
-    );
+    let result = match outcome {
+        Ok(result) => result,
+        Err(error) => format!("error: {error}"),
+    };
 
-    trace_line(&mut trace, "run.finished", "status=ok");
-
-    let total = response.usage.prompt_tokens + response.usage.completion_tokens;
-    let report = format!(
-        "{}\ntokens: prompt={} completion={} total={total}",
-        response.content.trim_end_matches('\n'),
-        response.usage.prompt_tokens,
-        response.usage.completion_tokens,
-    );
-
-    emit(io::stdout(), &report, ExitCode::SUCCESS)
+    (arguments, result)
 }
 
 /// A trace line never fails the run: a broken stderr has nowhere to report the
