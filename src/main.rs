@@ -356,8 +356,9 @@ fn mcp_list(command: &str, name: Option<&str>) -> ExitCode {
 }
 
 /// Reads a recorded log, folds it, and prints the summary plus one line per
-/// event. A read, parse or fold failure exits 1 with one `error:` line; the
-/// command never touches the provider or the config, so it runs without a key.
+/// content item. A read, parse or fold failure exits 1 with one `error:` line;
+/// the command never touches the provider or the config, so it runs without a
+/// key.
 fn context_show(path: &str) -> ExitCode {
     let source = match std::fs::read_to_string(path) {
         Ok(source) => source,
@@ -387,7 +388,7 @@ fn context_show(path: &str) -> ExitCode {
     };
 
     let mut lines = vec![context.summary()];
-    lines.extend(context.events().iter().map(ToString::to_string));
+    lines.extend(context.events().iter().flat_map(Event::lines));
 
     emit(io::stdout(), &lines.join("\n"), ExitCode::SUCCESS)
 }

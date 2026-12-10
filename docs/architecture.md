@@ -156,21 +156,23 @@ The event names used in this table (`approval.requested`, `run.finished`) are th
 | `id` | opaque string | `append` mints a UUIDv4. The fold accepts any string and never orders by it; identity is the pair `(run_id, seq)`. |
 | `run_id` | opaque string | the run's identity; every event in one log carries the same value, and the fold rejects a log that mixes two. The store makes it a foreign key at v0.8 (T-v08-04). |
 | `seq` | integer | per-run, starts at 1, gapless. The in-memory `append` allocates `events.len() + 1`; the store's `UNIQUE (run_id, seq)` guard and `MAX(seq) + 1` allocation are v0.8 concerns (T-v08-04), not the v0.3 allocator. |
-| `author` | enum | `system` \| `user` \| `agent` \| `tool`, serialized lowercase. |
+| `author` | enum | `user` \| `agent`, serialized lowercase. The user's input is `user`; everything the agent records — its response and the tool results — is `agent`. |
 | `at` | timestamp | UTC, RFC 3339 on the wire; the clock at append. |
-| `content` | `ContentItem` | exactly one tagged variant, below; never a secret (FR-305). |
+| `content` | `[ContentItem]` | a list of one or more tagged items, below; never a secret (FR-305). |
 
-`content` is the whole payload: there is no separate `kind` column and no free-form JSON body.
+`content` is the whole payload: there is no separate `kind` column and no free-form JSON body. An event carries a list because one agent turn can produce text and tool calls together; the tool results are a second `agent` event in the same step.
 
 | Variant | Shape | Purpose | Version |
 |---|---|---|---|
-| `Message` | `{ "type": "message", "role", "text" }` | a turn from `system`, `user`, `assistant` or `tool` (role serialized lowercase) | v0.3 |
-| `ToolCall` | `{ "type": "tool_call", "id", "tool", "args" }` | the agent requested a tool; `args` is JSON | v0.3 |
-| `ToolResult` | `{ "type": "tool_result", "tool_call_id", "tool", "ok", "output" }` | the tool's outcome, success or error-as-observation; `output` is JSON | v0.3 |
+| `Message` | `{ "type": "message", "role", "content" }` | a turn from `system`, `user` or `assistant` (role serialized lowercase) | v0.3 |
+| `ToolCall` | `{ "type": "tool_call", "tool_call_id", "name", "arguments" }` | the agent requested a tool; `arguments` is JSON | v0.3 |
+| `ToolResult` | `{ "type": "tool_result", "tool_call_id", "name", "status", "content" }` | the tool's outcome: `status` is `success` \| `error`, `content` is a list of output strings | v0.3 |
+
+`ToolResult::content` holds strings rather than nested `ContentItem`s: a tool returns text, and allowing nesting would let one result grow the log without bound.
 
 No variant is introduced between v0.3 and v0.5. Anything after that is owned by the task that adds it in `docs/tasks.md`; this section does not pre-list it. Persisting these rows in the store begins at v0.8 (T-v08-04).
 
-A provider response is not its own variant: it is an agent-authored `Message`, with each call it requested recorded as a `ToolCall`. The request itself is derived from the log, not stored (T-v05-01, principle 3). The step is not stored either: it is the number of agent-authored events (see §5).
+One step appends the agent's response event and, when it requested tools, a second agent-authored event carrying the results. A response is therefore not its own variant: it is an agent-authored event with a `Message` and its `ToolCall`s. The request itself is derived from the log, not stored (T-v05-01, principle 3); the step and the final result are derived too (see §5).
 
 Rules:
 
@@ -187,8 +189,8 @@ Rules:
 
 A run is the fold, in `seq` order, of its events into an `ExecutionContext` (FR-202). `from_events` validates that every event carries the same `run_id` and that `seq` runs `1..=N` with no gap and no repeat; a typed error names the offending `seq`. It then derives:
 
-- `current_step` — the number of agent-authored events, one per agent turn. It is computed from the log on every read and is not stored, so a live context and a fold of its own log cannot disagree.
-- `final_result` — the text of the last assistant `Message`, or none.
+- `current_step` — the number of agent-authored events whose content holds no `ToolResult`. One step appends the response event and, when the agent requested tools, a second agent-authored event with the results, so counting agent events would double-count; counting only the events without a `ToolResult` is the step. It is computed from the log on every read and is not stored, so a live context and a fold of its own log cannot disagree.
+- `final_result` — the assistant `Message` of the last event whose content holds neither a `ToolCall` nor a `ToolResult`. An event carrying text *and* a call is a working turn, never the answer.
 - `state` — empty at v0.3. The plan and other state maps arrive with the tasks that own them (T-v06-01, T-v06-02); spend arrives with T-v05-02.
 
 This fold is the only source of truth for resume; there is no serializer for the context and no side table it depends on. The provider request is rebuilt from the folded context by the context builder (T-v05-01), which is a pure function — what was sent is derivable, not stored (principle 3).

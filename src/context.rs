@@ -5,10 +5,11 @@
 //! an event that was appended cannot be changed afterwards. [`Event::seq`] is
 //! allocated from the log length, so the sequence has no gaps.
 //!
-//! [`ExecutionContext::from_events`] is the fold (FR-202): it checks that the
-//! recorded log is one run with a contiguous sequence, then derives the step
-//! counter, the last answer and the state map. A folded context behaves like one
-//! built by appending the same events.
+//! One event carries a list of [`ContentItem`]s. A response event holds a
+//! `Message` and, when the model asked for tools, its `ToolCall`s; the tool
+//! results are a second agent-authored event in the same step. The step and the
+//! final result are therefore derived from the log rather than stored, so a live
+//! context and a fold of its own log agree by construction (FR-202).
 //!
 //! The wire message in [`crate::llm`] is a provider detail; this module's
 //! content items are the log. They are deliberately separate types and may
@@ -21,23 +22,20 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Who produced an event.
+/// Who produced an event. The user's input is `user`; everything the agent
+/// records — its response and the tool results — is `agent`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Author {
-    System,
     User,
     Agent,
-    Tool,
 }
 
 impl fmt::Display for Author {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad(match self {
-            Author::System => "system",
             Author::User => "user",
             Author::Agent => "agent",
-            Author::Tool => "tool",
         })
     }
 }
@@ -49,28 +47,48 @@ pub enum MessageRole {
     System,
     User,
     Assistant,
-    Tool,
 }
 
-/// What one event contains. The `type` tag is what makes the log self-describing
-/// on disk, so a recorded run can be read without a schema.
+/// How a tool call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolStatus {
+    Success,
+    Error,
+}
+
+impl fmt::Display for ToolStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ToolStatus::Success => "success",
+            ToolStatus::Error => "error",
+        })
+    }
+}
+
+/// One item inside an event. The `type` tag is what makes the log
+/// self-describing on disk, so a recorded run can be read without a schema.
+///
+/// `ToolResult::content` holds the tool's output strings, not nested content
+/// items: a tool returns text, and nesting would let a result grow the log
+/// without bound.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentItem {
     Message {
         role: MessageRole,
-        text: String,
+        content: String,
     },
     ToolCall {
-        id: String,
-        tool: String,
-        args: Value,
+        tool_call_id: String,
+        name: String,
+        arguments: Value,
     },
     ToolResult {
         tool_call_id: String,
-        tool: String,
-        ok: bool,
-        output: Value,
+        name: String,
+        status: ToolStatus,
+        content: Vec<String>,
     },
 }
 
@@ -82,33 +100,33 @@ pub struct Event {
     pub seq: u64,
     pub author: Author,
     pub at: DateTime<Utc>,
-    pub content: ContentItem,
+    pub content: Vec<ContentItem>,
 }
 
-impl fmt::Display for Event {
-    /// One log line: the sequence number, the author padded to ten columns, and
-    /// the content rendered without its text. `message` carries no text on
-    /// purpose: the fold's summary is the answer, not the transcript.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} {:<10}{}",
-            self.seq,
-            self.author,
-            render(&self.content)
-        )
+impl Event {
+    /// One line per content item, all carrying this event's sequence number and
+    /// author. An event with several items is several lines, so the renderer
+    /// never hides one of them.
+    pub fn lines(&self) -> Vec<String> {
+        self.content
+            .iter()
+            .map(|item| format!("{} {:<10}{}", self.seq, self.author, render(item)))
+            .collect()
     }
 }
 
 fn render(content: &ContentItem) -> String {
     match content {
         ContentItem::Message { .. } => "message".to_owned(),
-        ContentItem::ToolCall { tool, args, .. } => format!("tool_call {tool} {args}"),
+        ContentItem::ToolCall {
+            name, arguments, ..
+        } => format!("tool_call {name} {arguments}"),
         ContentItem::ToolResult {
-            tool, ok, output, ..
-        } => {
-            format!("tool_result {tool} ok={ok} {output}")
-        }
+            name,
+            status,
+            content,
+            ..
+        } => format!("tool_result {name} {status} {}", content.join(", ")),
     }
 }
 
@@ -156,12 +174,11 @@ impl fmt::Display for ContextError {
 
 impl std::error::Error for ContextError {}
 
-/// The fold of a run's events: the log plus what is derived from it.
+/// The fold of a run's events: the log plus the state it carries.
 pub struct ExecutionContext {
     run_id: String,
     events: Vec<Event>,
     state: BTreeMap<String, Value>,
-    final_result: Option<String>,
 }
 
 impl ExecutionContext {
@@ -171,7 +188,6 @@ impl ExecutionContext {
             run_id: run_id.into(),
             events: Vec::new(),
             state: BTreeMap::new(),
-            final_result: None,
         }
     }
 
@@ -189,20 +205,11 @@ impl ExecutionContext {
     /// id is fresh and the timestamp is the clock at append time, so a caller
     /// cannot supply a sequence number that leaves a gap.
     ///
-    /// Nothing in the context is incremented: [`Self::current_step`] is computed
-    /// from the log, so appending an agent event is what advances the step. A
-    /// live context and a fold of its own log therefore agree by construction.
-    /// The final result is derived here for the same reason.
-    pub fn append(&mut self, author: Author, content: ContentItem) -> &Event {
+    /// Nothing is incremented: the step and the final result are computed from
+    /// the log on every read, so a live context and a fold of its own log agree
+    /// by construction.
+    pub fn append(&mut self, author: Author, content: Vec<ContentItem>) -> &Event {
         let seq = self.events.len() as u64 + 1;
-
-        if let ContentItem::Message {
-            role: MessageRole::Assistant,
-            text,
-        } = &content
-        {
-            self.final_result = Some(text.clone());
-        }
 
         self.events.push(Event {
             id: uuid::Uuid::new_v4().to_string(),
@@ -218,14 +225,20 @@ impl ExecutionContext {
             .expect("an event was just appended to a non-empty log")
     }
 
+    /// Appends one single-item event. A response event that carries both text
+    /// and tool calls uses [`Self::append`] with a list instead.
+    pub fn append_one(&mut self, author: Author, content: ContentItem) -> &Event {
+        self.append(author, vec![content])
+    }
+
     /// Folds a recorded log. The log must be one run whose `seq` runs `1..=N`
     /// with no gap and no repeat; anything else is a typed error naming the
     /// offending `seq`.
     ///
-    /// The step and the final result are not stored during the fold: both are
-    /// computed from the events, so a folded context is the same context a live
-    /// one would be after appending the same events. `state` is empty: nothing
-    /// in the log carries it yet.
+    /// The step and the final result are not stored: both are computed from the
+    /// events, so a folded context is the same context a live one would be after
+    /// appending the same events. `state` is empty: nothing in the log carries
+    /// it yet.
     pub fn from_events(events: Vec<Event>) -> Result<Self, ContextError> {
         let Some(first) = events.first() else {
             return Ok(ExecutionContext::new(String::new()));
@@ -256,29 +269,43 @@ impl ExecutionContext {
             }
         }
 
-        let final_result = events.iter().rev().find_map(|event| match &event.content {
-            ContentItem::Message {
-                role: MessageRole::Assistant,
-                text,
-            } => Some(text.clone()),
-            _ => None,
-        });
-
         Ok(ExecutionContext {
             run_id,
             events,
             state: BTreeMap::new(),
-            final_result,
         })
     }
 
-    /// The step the run is on: the number of agent-authored events. Zero before
-    /// the first agent turn. Computed from the log, so it cannot drift from it.
+    /// The step the run is on. One step appends the agent's response event and,
+    /// when it requested tools, a second agent-authored event with the results.
+    /// Counting agent events would therefore double-count a tool step, so a step
+    /// is an agent event whose content holds no `ToolResult`.
     pub fn current_step(&self) -> u32 {
         self.events
             .iter()
-            .filter(|event| event.author == Author::Agent)
+            .filter(|event| {
+                event.author == Author::Agent && !event.content.iter().any(is_tool_result)
+            })
             .count() as u32
+    }
+
+    /// The answer, taken from the last event that is neither a tool request nor
+    /// a tool result: its assistant `Message`, if it has one. An event carrying
+    /// text *and* a `ToolCall` is a working turn, never the final answer.
+    pub fn final_result(&self) -> Option<&str> {
+        let event = self
+            .events
+            .iter()
+            .rev()
+            .find(|event| !event.content.iter().any(is_tool_item))?;
+
+        event.content.iter().find_map(|item| match item {
+            ContentItem::Message {
+                role: MessageRole::Assistant,
+                content,
+            } => Some(content.as_str()),
+            _ => None,
+        })
     }
 
     pub fn state(&self) -> &BTreeMap<String, Value> {
@@ -289,14 +316,6 @@ impl ExecutionContext {
         self.state.insert(key.into(), value);
     }
 
-    pub fn final_result(&self) -> Option<&str> {
-        self.final_result.as_deref()
-    }
-
-    pub fn set_final_result(&mut self, text: impl Into<String>) {
-        self.final_result = Some(text.into());
-    }
-
     /// The fold's one-line report: what `kennel context show` prints above the
     /// event lines.
     pub fn summary(&self) -> String {
@@ -305,7 +324,18 @@ impl ExecutionContext {
             self.run_id,
             self.events.len(),
             self.current_step(),
-            self.final_result.as_deref().unwrap_or("")
+            self.final_result().unwrap_or("")
         )
     }
+}
+
+fn is_tool_result(item: &ContentItem) -> bool {
+    matches!(item, ContentItem::ToolResult { .. })
+}
+
+fn is_tool_item(item: &ContentItem) -> bool {
+    matches!(
+        item,
+        ContentItem::ToolCall { .. } | ContentItem::ToolResult { .. }
+    )
 }

@@ -1,4 +1,4 @@
-//! Checks of the event log, its fold, and `kennel context show`.
+//! Checks of the event log, its fold, the renderer, and `kennel context show`.
 //!
 //! The fixture is the recorded shape the proof command prints; the tests assert
 //! it byte for byte so the CLI and the fold cannot drift apart.
@@ -6,7 +6,9 @@
 use std::process::Command;
 
 use chrono::{DateTime, TimeZone, Utc};
-use kennel::context::{Author, ContentItem, ContextError, Event, ExecutionContext, MessageRole};
+use kennel::context::{
+    Author, ContentItem, ContextError, Event, ExecutionContext, MessageRole, ToolStatus,
+};
 use serde_json::{Value, json};
 
 const RUN: &str = "01J9Z6K3";
@@ -18,7 +20,7 @@ fn timestamp(seq: u64) -> DateTime<Utc> {
         .expect("the fixture timestamp is unambiguous")
 }
 
-fn event(seq: u64, run_id: &str, author: Author, content: ContentItem) -> Event {
+fn event(seq: u64, run_id: &str, author: Author, content: Vec<ContentItem>) -> Event {
     Event {
         id: format!("id-{seq}"),
         run_id: run_id.to_owned(),
@@ -32,24 +34,24 @@ fn event(seq: u64, run_id: &str, author: Author, content: ContentItem) -> Event 
 fn message(role: MessageRole, text: &str) -> ContentItem {
     ContentItem::Message {
         role,
-        text: text.to_owned(),
+        content: text.to_owned(),
     }
 }
 
-fn tool_call(id: &str, tool: &str, args: Value) -> ContentItem {
+fn tool_call(call_id: &str, name: &str, arguments: Value) -> ContentItem {
     ContentItem::ToolCall {
-        id: id.to_owned(),
-        tool: tool.to_owned(),
-        args,
+        tool_call_id: call_id.to_owned(),
+        name: name.to_owned(),
+        arguments,
     }
 }
 
-fn tool_result(id: &str, tool: &str, output: Value) -> ContentItem {
+fn tool_result(call_id: &str, name: &str, status: ToolStatus, content: &[&str]) -> ContentItem {
     ContentItem::ToolResult {
-        tool_call_id: id.to_owned(),
-        tool: tool.to_owned(),
-        ok: true,
-        output,
+        tool_call_id: call_id.to_owned(),
+        name: name.to_owned(),
+        status,
+        content: content.iter().map(|line| (*line).to_owned()).collect(),
     }
 }
 
@@ -62,13 +64,8 @@ fn stderr(output: &std::process::Output) -> String {
 }
 
 #[test]
-fn authors_and_roles_serialize_lowercase() {
-    for (author, wire) in [
-        (Author::System, "\"system\""),
-        (Author::User, "\"user\""),
-        (Author::Agent, "\"agent\""),
-        (Author::Tool, "\"tool\""),
-    ] {
+fn authors_roles_and_statuses_serialize_lowercase() {
+    for (author, wire) in [(Author::User, "\"user\""), (Author::Agent, "\"agent\"")] {
         assert_eq!(
             serde_json::to_string(&author).expect("author serializes"),
             wire
@@ -83,12 +80,25 @@ fn authors_and_roles_serialize_lowercase() {
         (MessageRole::System, "\"system\""),
         (MessageRole::User, "\"user\""),
         (MessageRole::Assistant, "\"assistant\""),
-        (MessageRole::Tool, "\"tool\""),
     ] {
         assert_eq!(serde_json::to_string(&role).expect("role serializes"), wire);
         assert_eq!(
             serde_json::from_str::<MessageRole>(wire).expect("role parses"),
             role
+        );
+    }
+
+    for (status, wire) in [
+        (ToolStatus::Success, "\"success\""),
+        (ToolStatus::Error, "\"error\""),
+    ] {
+        assert_eq!(
+            serde_json::to_string(&status).expect("status serializes"),
+            wire
+        );
+        assert_eq!(
+            serde_json::from_str::<ToolStatus>(wire).expect("status parses"),
+            status
         );
     }
 }
@@ -98,30 +108,30 @@ fn every_content_item_round_trips_with_its_type_tag() {
     let cases = [
         (
             message(MessageRole::User, "hi"),
-            json!({"type": "message", "role": "user", "text": "hi"}),
+            json!({"type": "message", "role": "user", "content": "hi"}),
         ),
         (
-            tool_call("call_1", "calculator", json!({"expression": "6*7"})),
+            tool_call("call-1", "calculator", json!({"expression": "6*7"})),
             json!({
                 "type": "tool_call",
-                "id": "call_1",
-                "tool": "calculator",
-                "args": {"expression": "6*7"},
+                "tool_call_id": "call-1",
+                "name": "calculator",
+                "arguments": {"expression": "6*7"},
             }),
         ),
         (
-            ContentItem::ToolResult {
-                tool_call_id: "call_1".to_owned(),
-                tool: "calculator".to_owned(),
-                ok: false,
-                output: json!({"error": "boom"}),
-            },
+            tool_result(
+                "call-1",
+                "calculator",
+                ToolStatus::Error,
+                &["boom", "trace"],
+            ),
             json!({
                 "type": "tool_result",
-                "tool_call_id": "call_1",
-                "tool": "calculator",
-                "ok": false,
-                "output": {"error": "boom"},
+                "tool_call_id": "call-1",
+                "name": "calculator",
+                "status": "error",
+                "content": ["boom", "trace"],
             }),
         ),
     ];
@@ -139,18 +149,22 @@ fn every_content_item_round_trips_with_its_type_tag() {
 }
 
 #[test]
-fn a_full_event_round_trips() {
+fn a_full_event_round_trips_with_a_content_list() {
     let event = event(
         1,
         RUN,
         Author::User,
-        message(MessageRole::User, "What is 6*7?"),
+        vec![message(MessageRole::User, "What is 6*7?")],
     );
 
     let wire = serde_json::to_string(&event).expect("event serializes");
     assert!(
         wire.contains("\"at\":\"2025-01-01T00:00:01Z\""),
         "timestamp is not RFC 3339: {wire}"
+    );
+    assert!(
+        wire.contains("\"content\":[{"),
+        "content is not a list: {wire}"
     );
 
     let parsed: Event = serde_json::from_str(&wire).expect("event parses");
@@ -173,14 +187,19 @@ fn the_fixture_folds_to_the_proof_summary() {
         "run=01J9Z6K3 events=7 step=3 final=\"49\""
     );
 
-    let lines: Vec<String> = context.events().iter().map(ToString::to_string).collect();
-    assert_eq!(lines[0], "1 user      message");
+    let lines: Vec<String> = context.events().iter().flat_map(Event::lines).collect();
     assert_eq!(
-        lines[1],
-        "2 agent     tool_call calculator {\"expression\":\"6*7\"}"
+        lines,
+        [
+            "1 user      message",
+            "2 agent     tool_call calculator {\"expression\":\"6*7\"}",
+            "3 agent     tool_result calculator success 42",
+            "4 user      message",
+            "5 agent     tool_call calculator {\"expression\":\"42+7\"}",
+            "6 agent     tool_result calculator success 49",
+            "7 agent     message",
+        ]
     );
-    assert_eq!(lines[2], "3 tool      tool_result calculator ok=true 42");
-    assert_eq!(lines[6], "7 agent     message");
 }
 
 #[test]
@@ -188,16 +207,19 @@ fn append_numbers_events_without_gaps_and_returns_a_stable_reference() {
     let mut context = ExecutionContext::new("run-append");
 
     let first = context
-        .append(Author::User, message(MessageRole::User, "hello"))
+        .append_one(Author::User, message(MessageRole::User, "hello"))
         .clone();
     assert_eq!(first.seq, 1);
 
-    let second = context.append(Author::Agent, tool_call("call_1", "calculator", json!({})));
+    let second = context.append_one(
+        Author::Agent,
+        tool_call("call-1", "calculator", json!({"expression": "1+1"})),
+    );
     assert_eq!(second.seq, 2);
 
-    let third = context.append(
-        Author::Tool,
-        tool_result("call_1", "calculator", json!({"expression": "1+1"})),
+    let third = context.append_one(
+        Author::Agent,
+        tool_result("call-1", "calculator", ToolStatus::Success, &["2"]),
     );
     assert_eq!(third.seq, 3);
 
@@ -220,12 +242,16 @@ fn append_numbers_events_without_gaps_and_returns_a_stable_reference() {
 fn a_folded_context_matches_one_built_by_appending() {
     let mut live = ExecutionContext::new("run-live");
 
-    live.append(Author::User, message(MessageRole::User, "What is 6*7?"));
-    live.append(
+    live.append_one(Author::User, message(MessageRole::User, "What is 6*7?"));
+    live.append_one(
         Author::Agent,
-        tool_call("call_1", "calculator", json!({"expression": "6*7"})),
+        tool_call("call-1", "calculator", json!({"expression": "6*7"})),
     );
-    live.append(Author::Tool, tool_result("call_1", "calculator", json!(42)));
+    live.append_one(
+        Author::Agent,
+        tool_result("call-1", "calculator", ToolStatus::Success, &["42"]),
+    );
+    live.append_one(Author::Agent, message(MessageRole::Assistant, "42"));
 
     let events: Vec<Event> = live.events().to_vec();
     let folded = ExecutionContext::from_events(events).expect("the live log is valid");
@@ -239,13 +265,13 @@ fn a_folded_context_matches_one_built_by_appending() {
 }
 
 #[test]
-fn each_agent_append_is_one_step_and_the_fold_agrees() {
+fn each_agent_event_without_a_tool_result_is_one_step() {
     let mut live = ExecutionContext::new("run-steps");
 
     assert_eq!(live.current_step(), 0, "a fresh context is on step zero");
 
     for _ in 0..3 {
-        live.append(Author::Agent, message(MessageRole::Assistant, "thinking"));
+        live.append_one(Author::Agent, message(MessageRole::Assistant, "thinking"));
     }
 
     assert_eq!(live.current_step(), 3, "three agent events are three steps");
@@ -261,10 +287,123 @@ fn each_agent_append_is_one_step_and_the_fold_agrees() {
 }
 
 #[test]
+fn a_tool_result_event_does_not_advance_the_step() {
+    let mut live = ExecutionContext::new("run-step-rule");
+
+    live.append_one(
+        Author::Agent,
+        tool_call("call-1", "calculator", json!({"expression": "6*7"})),
+    );
+    assert_eq!(live.current_step(), 1, "the response event is the step");
+
+    live.append_one(
+        Author::Agent,
+        tool_result("call-1", "calculator", ToolStatus::Success, &["42"]),
+    );
+    assert_eq!(
+        live.current_step(),
+        1,
+        "the tool-results event is part of the same step"
+    );
+
+    live.append_one(Author::Agent, message(MessageRole::Assistant, "42"));
+    assert_eq!(live.current_step(), 2, "the next response is step two");
+
+    let folded =
+        ExecutionContext::from_events(live.events().to_vec()).expect("the live log is valid");
+    assert_eq!(folded.current_step(), 2);
+}
+
+#[test]
+fn an_event_with_many_items_renders_one_line_per_item() {
+    let mut context = ExecutionContext::new("run-multi");
+    let event = context.append(
+        Author::Agent,
+        vec![
+            message(MessageRole::Assistant, "Let me calculate."),
+            tool_call("call-1", "calculator", json!({"expression": "6*7"})),
+        ],
+    );
+
+    assert_eq!(event.seq, 1);
+    assert_eq!(
+        event.lines(),
+        [
+            "1 agent     message",
+            "1 agent     tool_call calculator {\"expression\":\"6*7\"}",
+        ]
+    );
+}
+
+#[test]
+fn a_tool_result_renders_its_status_and_joined_content() {
+    let event = event(
+        1,
+        RUN,
+        Author::Agent,
+        vec![tool_result(
+            "call-1",
+            "calculator",
+            ToolStatus::Error,
+            &["boom", "trace"],
+        )],
+    );
+
+    assert_eq!(
+        event.lines(),
+        ["1 agent     tool_result calculator error boom, trace"]
+    );
+}
+
+#[test]
+fn an_event_with_a_tool_call_is_not_a_final_result() {
+    let mut live = ExecutionContext::new("run-partial");
+
+    live.append(
+        Author::Agent,
+        vec![
+            message(MessageRole::Assistant, "I will use a tool."),
+            tool_call("call-1", "calculator", json!({"expression": "6*7"})),
+        ],
+    );
+
+    assert_eq!(
+        live.final_result(),
+        None,
+        "a working turn is never the answer"
+    );
+
+    let folded =
+        ExecutionContext::from_events(live.events().to_vec()).expect("the live log is valid");
+    assert_eq!(folded.final_result(), None);
+}
+
+#[test]
+fn a_final_agent_message_sets_the_final_result() {
+    let mut live = ExecutionContext::new("run-final");
+
+    live.append_one(Author::User, message(MessageRole::User, "What is 6*7?"));
+    live.append_one(Author::Agent, message(MessageRole::Assistant, "42"));
+    assert_eq!(live.final_result(), Some("42"));
+
+    live.append_one(Author::Agent, message(MessageRole::Assistant, "43"));
+    assert_eq!(live.final_result(), Some("43"), "the last answer wins");
+
+    let folded =
+        ExecutionContext::from_events(live.events().to_vec()).expect("the live log is valid");
+    assert_eq!(folded.final_result(), Some("43"));
+}
+
+#[test]
 fn a_gap_is_a_typed_error() {
     let events = vec![
-        event(1, RUN, Author::User, message(MessageRole::User, "hi")),
-        event(3, RUN, Author::User, message(MessageRole::User, "again")),
+        event(1, RUN, Author::User, vec![message(MessageRole::User, "hi")]),
+        event(
+            3,
+            RUN,
+            Author::User,
+            vec![message(MessageRole::User, "again")],
+        ),
     ];
 
     let error = ExecutionContext::from_events(events)
@@ -283,9 +422,19 @@ fn a_gap_is_a_typed_error() {
 #[test]
 fn a_duplicate_is_a_typed_error() {
     let events = vec![
-        event(1, RUN, Author::User, message(MessageRole::User, "hi")),
-        event(2, RUN, Author::User, message(MessageRole::User, "again")),
-        event(2, RUN, Author::User, message(MessageRole::User, "again")),
+        event(1, RUN, Author::User, vec![message(MessageRole::User, "hi")]),
+        event(
+            2,
+            RUN,
+            Author::User,
+            vec![message(MessageRole::User, "again")],
+        ),
+        event(
+            2,
+            RUN,
+            Author::User,
+            vec![message(MessageRole::User, "again")],
+        ),
     ];
 
     let error = ExecutionContext::from_events(events)
@@ -298,8 +447,13 @@ fn a_duplicate_is_a_typed_error() {
 #[test]
 fn a_mixed_run_id_is_a_typed_error() {
     let events = vec![
-        event(1, RUN, Author::User, message(MessageRole::User, "hi")),
-        event(2, "OTHER", Author::User, message(MessageRole::User, "hi")),
+        event(1, RUN, Author::User, vec![message(MessageRole::User, "hi")]),
+        event(
+            2,
+            "OTHER",
+            Author::User,
+            vec![message(MessageRole::User, "hi")],
+        ),
     ];
 
     let error = ExecutionContext::from_events(events)
@@ -338,10 +492,10 @@ fn the_show_command_prints_the_proof() {
             "run=01J9Z6K3 events=7 step=3 final=\"49\"\n",
             "1 user      message\n",
             "2 agent     tool_call calculator {\"expression\":\"6*7\"}\n",
-            "3 tool      tool_result calculator ok=true 42\n",
+            "3 agent     tool_result calculator success 42\n",
             "4 user      message\n",
             "5 agent     tool_call calculator {\"expression\":\"42+7\"}\n",
-            "6 tool      tool_result calculator ok=true 49\n",
+            "6 agent     tool_result calculator success 49\n",
             "7 agent     message\n",
         )
     );
@@ -389,8 +543,13 @@ fn a_recorded_gap_exits_1_with_the_typed_message() {
     let dir = tempfile::tempdir().expect("failed to create a temp directory");
     let path = dir.path().join("gap.json");
     let events = vec![
-        event(1, RUN, Author::User, message(MessageRole::User, "hi")),
-        event(3, RUN, Author::User, message(MessageRole::User, "again")),
+        event(1, RUN, Author::User, vec![message(MessageRole::User, "hi")]),
+        event(
+            3,
+            RUN,
+            Author::User,
+            vec![message(MessageRole::User, "again")],
+        ),
     ];
     let wire = serde_json::to_string(&events).expect("events serialize");
     std::fs::write(&path, wire).expect("failed to write the fixture");
