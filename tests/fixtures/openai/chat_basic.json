@@ -1,0 +1,29 @@
+{
+  "id": "chatcmpl-8f3c1a2b",
+  "object": "chat.completion",
+  "created": 1765339200,
+  "model": "deepseek-v4.1-flash",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "ok"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 37,
+    "completion_tokens": 10,
+    "total_tokens": 47,
+    "cost": 0.000012,
+    "opencode.billing_source": "subscription",
+    "opencode.allowance": "monthly",
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "audio_tokens": 0
+    },
+    "reasoning_tokens": 0
+  }
+}

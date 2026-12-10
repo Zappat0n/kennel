@@ -2,7 +2,7 @@
 
 Self-hosted Rust framework for building an AI agent, and — from v0.8 — an operations platform for running it. One binary, one SQLite file, designed for a 2 GB VPS with remote LLM APIs.
 
-**Status: v0.1 in progress. T-v01-01 (binary skeleton and CI) and T-v01-02 (config and secret loading) are implemented on disk; CI has not run for T-v01-02. No API call exists yet.** The previous tree was deleted on 2026-12-10 because it shipped types and abstractions before anything could run. The rebuild is incremental and vertical: each version ends in a command whose real output is the proof.
+**Status: v0.1 in progress. T-v01-01 (binary skeleton and CI), T-v01-02 (config and secret loading) and T-v01-03 (one provider call with a recorded mock) are implemented on disk; CI has not run for T-v01-02 or T-v01-03. `kennel provider check` makes one real chat call; `kennel ask` and the trace are not built.** The previous tree was deleted on 2026-12-10 because it shipped types and abstractions before anything could run. The rebuild is incremental and vertical: each version ends in a command whose real output is the proof.
 
 - `docs/prd.md` — problem, users, principles, domain model, functional and non-functional requirements, the release order, resolved decisions
 - `docs/tasks.md` — the plan: one task per PR, each with `Reqs`, `Do`, `Proof`, `Mock` and `Done`; version gates
@@ -11,4 +11,4 @@ Self-hosted Rust framework for building an AI agent, and — from v0.8 — an op
 
 Release order: v0.1 one API call → v0.2 tools → v0.3 the ReAct agent → v0.4 knowledge → v0.5 memory → v0.6 planning and reflection → v0.7 code execution → v0.8 multi-agent *and the platform begins* → v0.9 evaluation → v1.0 operable. Each version is runnable on its own and depends only on the versions before it.
 
-The repository is one binary crate from v0.1: `Cargo.toml` and `src/` appeared with T-v01-01, modules appear with the version that introduces them. There is no Cargo workspace, no crate split and no UI until the platform lands at v0.8.
+The repository is one crate from v0.1: `Cargo.toml` and `src/` appeared with T-v01-01, modules appear with the version that introduces them. `src/lib.rs` exposes those modules to the integration tests and `src/main.rs` wires the CLI. There is no Cargo workspace, no second crate and no UI until the platform lands at v0.8.
