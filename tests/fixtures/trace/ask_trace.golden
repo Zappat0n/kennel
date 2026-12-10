@@ -1,0 +1,4 @@
+[trace] 1 run.started input="What is 2 + 2?"
+[trace] 2 provider.request model=test-model messages=1
+[trace] 3 provider.response tokens=18/2 finish=stop
+[trace] 4 run.finished status=ok

@@ -4,9 +4,14 @@ use std::time::Instant;
 
 use kennel::config::{self, Overrides};
 use kennel::llm::LlmClient;
+use kennel::trace::Trace;
 
 const USAGE: &str = "Usage: kennel [OPTIONS]";
 const CHECK_PROMPT: &str = "Reply with the single word: ok";
+
+/// `LlmClient::chat` sends exactly one user message in v0.1; the trace reports
+/// the number actually sent, not a guess about the loop that arrives at v0.3.
+const MESSAGES_SENT: usize = 1;
 
 enum Command {
     Version,
@@ -17,6 +22,7 @@ enum Command {
     Ask {
         prompt: String,
         overrides: Overrides,
+        trace: bool,
     },
 }
 
@@ -31,7 +37,11 @@ fn main() -> ExitCode {
         Command::Usage => emit(io::stderr(), USAGE, ExitCode::from(2)),
         Command::ConfigCheck(overrides) => config_check(overrides),
         Command::ProviderCheck => provider_check(),
-        Command::Ask { prompt, overrides } => ask(&prompt, overrides),
+        Command::Ask {
+            prompt,
+            overrides,
+            trace,
+        } => ask(&prompt, overrides, trace),
     }
 }
 
@@ -83,12 +93,19 @@ fn parse_provider(args: &[String]) -> Command {
 /// Every non-flag argument is part of the prompt, so an unquoted prompt works
 /// as well as a quoted one. Flags may sit on either side of the words; the
 /// `--flag=value` form is deliberately absent, matching `config check`.
+/// `--trace` takes no value, so it may appear anywhere among the words.
 fn parse_ask(args: &[String]) -> Command {
     let mut overrides = Overrides::default();
     let mut words: Vec<&str> = Vec::new();
+    let mut trace = false;
     let mut rest = args.iter();
 
     while let Some(arg) = rest.next() {
+        if arg == "--trace" {
+            trace = true;
+            continue;
+        }
+
         let slot = match arg.as_str() {
             "--model" => &mut overrides.model,
             "--base-url" => &mut overrides.base_url,
@@ -111,7 +128,11 @@ fn parse_ask(args: &[String]) -> Command {
         return Command::Usage;
     }
 
-    Command::Ask { prompt, overrides }
+    Command::Ask {
+        prompt,
+        overrides,
+        trace,
+    }
 }
 
 fn config_check(overrides: Overrides) -> ExitCode {
@@ -154,21 +175,50 @@ fn provider_check() -> ExitCode {
     emit(io::stdout(), &report, ExitCode::SUCCESS)
 }
 
-fn ask(prompt: &str, overrides: Overrides) -> ExitCode {
+fn ask(prompt: &str, overrides: Overrides, traced: bool) -> ExitCode {
     let config = match config::resolve(overrides) {
         Ok(config) => config,
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(2)),
     };
 
+    let mut trace = traced.then(|| Trace::new(io::stderr()));
+
+    trace_line(&mut trace, "run.started", &format!("input={prompt:?}"));
+
     let client = match LlmClient::new(&config) {
         Ok(client) => client,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+        Err(error) => {
+            trace_line(&mut trace, "run.finished", "status=failed");
+            return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
+        }
     };
+
+    trace_line(
+        &mut trace,
+        "provider.request",
+        &format!("model={} messages={MESSAGES_SENT}", config.model),
+    );
 
     let response = match client.chat(prompt) {
         Ok(response) => response,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+        Err(error) => {
+            trace_line(&mut trace, "run.finished", "status=failed");
+            return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
+        }
     };
+
+    trace_line(
+        &mut trace,
+        "provider.response",
+        &format!(
+            "tokens={}/{} finish={}",
+            response.usage.prompt_tokens,
+            response.usage.completion_tokens,
+            response.finish_reason.as_deref().unwrap_or("unknown"),
+        ),
+    );
+
+    trace_line(&mut trace, "run.finished", "status=ok");
 
     let total = response.usage.prompt_tokens + response.usage.completion_tokens;
     let report = format!(
@@ -179,6 +229,14 @@ fn ask(prompt: &str, overrides: Overrides) -> ExitCode {
     );
 
     emit(io::stdout(), &report, ExitCode::SUCCESS)
+}
+
+/// A trace line never fails the run: a broken stderr has nowhere to report the
+/// failure anyway. `Trace` itself still keeps the sequence contiguous.
+fn trace_line(trace: &mut Option<Trace<io::Stderr>>, kind: &str, fields: &str) {
+    if let Some(trace) = trace {
+        let _ = trace.line(kind, fields);
+    }
 }
 
 fn emit(mut stream: impl Write, line: &str, code: ExitCode) -> ExitCode {

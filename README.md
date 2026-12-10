@@ -2,7 +2,7 @@
 
 Self-hosted Rust framework for building an AI agent, and — from v0.8 — an operations platform for running it. One binary, one SQLite file, designed for a 2 GB VPS with remote LLM APIs.
 
-**Status: v0.1 in progress. T-v01-01 (binary skeleton and CI), T-v01-02 (config and secret loading), T-v01-03 (one provider call with a recorded mock) and T-v01-04 (`kennel ask`) are implemented on disk; CI has not run for T-v01-02, T-v01-03 or T-v01-04. `kennel provider check` and `kennel ask` make one real chat call; the trace is not built.** The previous tree was deleted on 2026-12-10 because it shipped types and abstractions before anything could run. The rebuild is incremental and vertical: each version ends in a command whose real output is the proof.
+**Status: v0.1 in progress. T-v01-01 (binary skeleton and CI), T-v01-02 (config and secret loading), T-v01-03 (one provider call with a recorded mock), T-v01-04 (`kennel ask`) and T-v01-05 (`kennel ask --trace`) are implemented on disk; CI has not run for T-v01-02 through T-v01-05. `kennel provider check` and `kennel ask` make one real chat call; `--trace` writes four numbered lines to stderr, so stdout stays answer-only.** The previous tree was deleted on 2026-12-10 because it shipped types and abstractions before anything could run. The rebuild is incremental and vertical: each version ends in a command whose real output is the proof.
 
 - `docs/prd.md` — problem, users, principles, domain model, functional and non-functional requirements, the release order, resolved decisions
 - `docs/tasks.md` — the plan: one task per PR, each with `Reqs`, `Do`, `Proof`, `Mock` and `Done`; version gates
