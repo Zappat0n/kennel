@@ -1,6 +1,6 @@
 # Kennel — Task Plan
 
-- **Status:** v0.1 implemented on disk; v0.2 in progress. T-v01-01 (binary skeleton and CI), T-v01-02 (config and secret loading), T-v01-03 (one provider call with a recorded mock), T-v01-04 (`kennel ask`), T-v01-05 (the run's trace lines), T-v02-01 (tool definition, schema and the calculator), T-v02-02 (registry, allowlist and dispatch), T-v02-03 (tool-call round trip in `kennel ask`) and T-v02-04 (MCP client and namespaced tools) are implemented on disk. CI has not run for T-v01-02 through T-v02-04. `kennel provider check` makes one real chat call; `kennel ask` sends the tool definitions with its request, runs every requested tool through the registry, prints each call as `[tool] <name> <args> -> <result>` on stderr and calls the provider again, up to eight times, summing usage into the final `tokens:` line; `kennel ask --trace` writes its numbered lines to stderr, so stdout stays answer-only; `kennel tool schema calculator` prints the definition derived from the argument type, `kennel tool run calculator --args '<json>'` runs it without a provider call, and `kennel tools list` prints one line per callable tool; `kennel mcp list --command '<cmd>'` speaks newline-delimited JSON-RPC 2.0 to a stdio MCP server, namespaces every tool as `mcp:<server>:<tool>` with the server's `inputSchema` unchanged, and prints them aligned, while `kennel ask --mcp '<cmd>'` registers those tools alongside `calculator` for the same bounded loop. The previous tree — domain types, event schema, tool registry, the crate layout — was deleted on 2026-12-10 because it shipped before anything could run.
+- **Status:** v0.1 implemented on disk; v0.2 in progress. T-v01-01 (binary skeleton and CI), T-v01-02 (config and secret loading), T-v01-03 (one provider call with a recorded mock), T-v01-04 (`kennel ask`), T-v01-05 (the run's trace lines), T-v02-01 (tool definition, schema and the calculator), T-v02-02 (registry, allowlist and dispatch), T-v02-03 (tool-call round trip in `kennel ask`), T-v02-04 (MCP client and namespaced tools) and T-v02-05 (network and time tools) are implemented on disk. CI has not run for T-v01-02 through T-v02-05. `kennel provider check` makes one real chat call; `kennel ask` sends the tool definitions with its request, runs every requested tool through the registry, prints each call as `[tool] <name> <args> -> <result>` on stderr and calls the provider again, up to eight times, summing usage into the final `tokens:` line; `kennel ask --trace` writes its numbered lines to stderr, so stdout stays answer-only; `kennel tool schema calculator` prints the definition derived from the argument type, `kennel tool run calculator --args '<json>'` runs it without a provider call, and `kennel tools list` prints one aligned line per callable tool; `kennel mcp list --command '<cmd>'` speaks newline-delimited JSON-RPC 2.0 to a stdio MCP server, namespaces every tool as `mcp:<server>:<tool>` with the server's `inputSchema` unchanged, and prints them aligned, while `kennel ask --mcp '<cmd>'` registers those tools alongside the built-ins for the same bounded loop; `kennel tool run http_fetch --args '{"url":"https://example.com"}'` fetches one https URL after blocking private, link-local and metadata addresses, with a redirect cap, a 1 MiB response cap and a 10 s timeout, and prints `status type N bytes`; `kennel tool run current_time --args '{"timezone":"Europe/Paris"}'` prints one RFC 3339 line carrying the zone's offset and name. The previous tree — domain types, event schema, tool registry, the crate layout — was deleted on 2026-12-10 because it shipped before anything could run.
 - **Order:** the order is the project's own. Each version is runnable on its own and depends only on the versions before it; no type, module or abstraction exists before the version that uses it. `docs/prd.md` §8 is the authority on order.
 - **What this file is:** the work breakdown. `docs/prd.md` is *what* and *why*; `docs/architecture.md` is *how*; `docs/adr/` records decisions; this file is *what to build next, in what order, and how to prove it*.
 
@@ -202,11 +202,14 @@ The next step is action. This version lets the model ask for a tool, runs the to
 - **Proof:**
   ```
   $ kennel tools list
-  calculator  Evaluate an arithmetic expression
+  calculator    Evaluate an arithmetic expression
+  current_time  Current time in an IANA timezone
+  http_fetch    Fetch an https URL and report its status, content type and size
   $ kennel tool run unknown --args '{}'; echo "exit=$?"
-  error: tool 'unknown' is not registered (available: calculator)
+  error: tool 'unknown' is not registered (available: calculator, current_time, http_fetch)
   exit=1
   ```
+  The listing grew to three tools at T-v02-05; the alignment and the typed unknown-name error are what this task proves.
 - **Mock:** registry construction rejects duplicate and empty names; lookup of an unknown name is a typed error; a tool outside the passed allowlist is not resolvable even when it is registered globally.
 - **Done:** both commands as above; one lookup path; nothing callable that the agent was not given.
 
@@ -253,6 +256,7 @@ The next step is action. This version lets the model ask for a tool, runs the to
   $ kennel tool run http_fetch --args '{"url":"http://169.254.169.254/latest/meta-data"}'
   error: blocked address 169.254.169.254 (link-local)
   ```
+  The recorded byte count is whatever the site returned on the day; it is network-dependent, and what must hold is the shape `status type N bytes`.
 - **Mock:** a table of blocked destinations (10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, `::1`, the metadata hostname), a redirect to a private address, an oversized body and a timeout; the stub asserts no request was made to a blocked address; `current_time` renders a fixed clock in two zones.
 - **Done:** both commands as above; every blocked case is a typed error before the socket; no panic.
 

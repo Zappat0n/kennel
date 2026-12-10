@@ -58,44 +58,45 @@ fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).expect("stderr is not UTF-8")
 }
 
-/// The run's tool definitions in registry order: `calculator` first, then the
+/// The run's tool definitions in registry order: every built-in first, then the
 /// server's tools by name. The parameters are the stub's `inputSchema` verbatim,
 /// including `x-kennel-passthrough`, which no `schemars` derive emits.
 fn expected_tools() -> Value {
-    json!([
-        kennel::tools::registry().definitions()[0],
-        {
-            "type": "function",
-            "function": {
-                "name": "mcp:stub:add",
-                "description": "Add two numbers",
-                "parameters": {
-                    "type": "object",
-                    "x-kennel-passthrough": {"kept": true},
-                    "properties": {
-                        "a": {"type": "integer"},
-                        "b": {"type": "integer"},
-                    },
-                    "required": ["a", "b"],
+    let mut tools = kennel::tools::registry().definitions();
+
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "mcp:stub:add",
+            "description": "Add two numbers",
+            "parameters": {
+                "type": "object",
+                "x-kennel-passthrough": {"kept": true},
+                "properties": {
+                    "a": {"type": "integer"},
+                    "b": {"type": "integer"},
                 },
+                "required": ["a", "b"],
             },
         },
-        {
-            "type": "function",
-            "function": {
-                "name": "mcp:stub:echo",
-                "description": "Echo the input",
-                "parameters": {
-                    "type": "object",
-                    "x-kennel-passthrough": {"kept": true},
-                    "properties": {
-                        "message": {"type": "string", "maxLength": 100},
-                    },
-                    "required": ["message"],
+    }));
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "mcp:stub:echo",
+            "description": "Echo the input",
+            "parameters": {
+                "type": "object",
+                "x-kennel-passthrough": {"kept": true},
+                "properties": {
+                    "message": {"type": "string", "maxLength": 100},
                 },
+                "required": ["message"],
             },
-        }
-    ])
+        },
+    }));
+
+    Value::Array(tools)
 }
 
 fn request_body(messages: Value) -> Value {
