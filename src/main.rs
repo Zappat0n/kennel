@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use kennel::config::{self, Overrides};
 use kennel::llm::LlmClient;
+use kennel::tools;
 use kennel::trace::Trace;
+use serde_json::Value;
 
 const USAGE: &str = "Usage: kennel [OPTIONS]";
 const CHECK_PROMPT: &str = "Reply with the single word: ok";
@@ -24,6 +26,11 @@ enum Command {
         overrides: Overrides,
         trace: bool,
     },
+    ToolSchema(String),
+    ToolRun {
+        name: String,
+        args: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -42,6 +49,8 @@ fn main() -> ExitCode {
             overrides,
             trace,
         } => ask(&prompt, overrides, trace),
+        Command::ToolSchema(name) => tool_schema(&name),
+        Command::ToolRun { name, args } => tool_run(&name, &args),
     }
 }
 
@@ -54,6 +63,7 @@ fn parse(args: impl Iterator<Item = String>) -> Command {
         Some("config") => parse_config(&args[1..]),
         Some("provider") => parse_provider(&args[1..]),
         Some("ask") => parse_ask(&args[1..]),
+        Some("tool") => parse_tool(&args[1..]),
         _ => Command::Usage,
     }
 }
@@ -132,6 +142,48 @@ fn parse_ask(args: &[String]) -> Command {
         prompt,
         overrides,
         trace,
+    }
+}
+
+/// `tool schema <name>` and `tool run <name> --args '<json>'` take exactly
+/// those shapes: a missing name, a missing `--args` value or an extra word is a
+/// usage error, not a guess.
+fn parse_tool(args: &[String]) -> Command {
+    match args {
+        [subcommand, name] if subcommand == "schema" => Command::ToolSchema(name.clone()),
+        [subcommand, name, flag, json] if subcommand == "run" && flag == "--args" => {
+            Command::ToolRun {
+                name: name.clone(),
+                args: json.clone(),
+            }
+        }
+        _ => Command::Usage,
+    }
+}
+
+fn tool_schema(name: &str) -> ExitCode {
+    match tools::definition(name) {
+        // `Value`'s `Display` is `serde_json::to_string`: compact, one line.
+        Ok(definition) => emit(io::stdout(), &definition.to_string(), ExitCode::SUCCESS),
+        Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    }
+}
+
+fn tool_run(name: &str, args: &str) -> ExitCode {
+    let parsed: Value = match serde_json::from_str(args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return emit(
+                io::stderr(),
+                &format!("error: invalid arguments: {error}"),
+                ExitCode::from(1),
+            );
+        }
+    };
+
+    match tools::run(name, &parsed) {
+        Ok(result) => emit(io::stdout(), &result, ExitCode::SUCCESS),
+        Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     }
 }
 
