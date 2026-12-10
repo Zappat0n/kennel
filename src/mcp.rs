@@ -8,8 +8,9 @@
 //!
 //! A call has its own timeout: the reader runs on its own thread and the caller
 //! waits on a channel, so a server that never answers cannot block the process.
-//! The child is killed and waited on in [`McpClient::drop`], so no `mcp list`
-//! or `ask` leaves a zombie behind.
+//! The child is started in its own process group and the whole group is killed
+//! in [`McpClient::drop`], so no `mcp list` or `ask` leaves a zombie behind —
+//! including a grandchild the shell forked instead of `exec`ing.
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
@@ -110,7 +111,9 @@ enum ReaderEvent {
 }
 
 pub struct McpClient {
-    child: Child,
+    /// `None` once the server has been terminated, so a second kill path (a
+    /// read timeout followed by `drop`) cannot signal a recycled pid.
+    child: Option<Child>,
     stdin: ChildStdin,
     lines: Receiver<ReaderEvent>,
     next_id: u64,
@@ -119,7 +122,8 @@ pub struct McpClient {
 }
 
 impl McpClient {
-    /// Spawns `/bin/sh -c "<command>"` and runs the handshake.
+    /// Spawns `/bin/sh -c "<command>"` in its own process group and runs the
+    /// handshake.
     ///
     /// stderr is `/dev/null`: nothing the server logs reaches the terminal, and
     /// an unread pipe can never fill and stall the server. A failed handshake
@@ -131,9 +135,7 @@ impl McpClient {
             ));
         }
 
-        let mut child = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(command)
+        let mut child = shell_command(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -150,7 +152,7 @@ impl McpClient {
             .ok_or_else(|| McpError::Spawn("the child has no stdout".to_owned()))?;
 
         let mut client = Self {
-            child,
+            child: Some(child),
             stdin,
             lines: spawn_reader(stdout),
             next_id: 0,
@@ -286,16 +288,17 @@ impl McpClient {
             .map_err(|_| McpError::Exited)
     }
 
-    /// Waits at most `timeout` for one line. On a timeout the child is killed
-    /// here rather than at drop, so a caller that catches the error and keeps
-    /// the client cannot read stale output from a server that is still running.
+    /// Waits at most `timeout` for one line. On a timeout the server's process
+    /// group is killed and reaped here rather than at drop, so a caller that
+    /// catches the error and keeps the client cannot read stale output from a
+    /// server that is still running.
     fn next_line(&mut self) -> Result<String, McpError> {
         match self.lines.recv_timeout(self.timeout) {
             Ok(ReaderEvent::Line(line)) => Ok(line),
             Ok(ReaderEvent::Eof) => Err(McpError::Exited),
             Ok(ReaderEvent::Failed(message)) => Err(McpError::Protocol(message)),
             Err(RecvTimeoutError::Timeout) => {
-                let _ = self.child.kill();
+                terminate(&mut self.child);
                 Err(McpError::Timeout)
             }
             Err(RecvTimeoutError::Disconnected) => Err(McpError::Exited),
@@ -307,9 +310,53 @@ impl Drop for McpClient {
     /// Kills and waits: a `mcp list` or `ask` that returns must not leave the
     /// server running, and an unreaped child is a zombie.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate(&mut self.child);
     }
+}
+
+/// `/bin/sh -c "<command>"`, in a process group of its own.
+///
+/// `process_group(0)` makes the shell's pid its group id, which is what lets
+/// [`terminate`] kill a command the shell forked rather than `exec`ed: dash
+/// forks when the command starts with an environment assignment, so killing
+/// only the shell would leave the real server running as an orphan.
+fn shell_command(command: &str) -> Command {
+    let mut shell = Command::new("/bin/sh");
+    shell.arg("-c").arg(command);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        shell.process_group(0);
+    }
+
+    shell
+}
+
+/// Kills everything the server started, then reaps the shell.
+///
+/// A negative pid means "this process group" to `kill(2)`, and the group is the
+/// one [`shell_command`] created, so the signal cannot reach a group kennel did
+/// not start. Taking the child leaves `None` behind, so the second kill path
+/// (timeout, then drop) does nothing instead of signalling a recycled pid.
+fn terminate(child: &mut Option<Child>) {
+    let Some(mut child) = child.take() else {
+        return;
+    };
+
+    let pid = child.id() as i32;
+
+    // SAFETY: `kill(2)` is called with a group id kennel created by spawning
+    // the shell with `process_group(0)`; the signal is `SIGKILL` and no memory
+    // is shared with the callee.
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn spawn_reader(stdout: ChildStdout) -> Receiver<ReaderEvent> {
