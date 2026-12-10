@@ -68,7 +68,7 @@ Everything is planned. Nothing is shipped.
 | MCP client, namespaced tools | v0.2 | T-v02-04 |
 | `http_fetch` with SSRF guards, `current_time` | v0.2 | T-v02-05 |
 | Content items, events, `ExecutionContext` | v0.3 | T-v03-01 |
-| One `Tool` trait for local and MCP tools | v0.3 | T-v03-02 |
+| One `Tool` trait for local and MCP tools; execute receives the `ExecutionContext` | v0.3 | T-v03-02 |
 | `LlmRequest`/`LlmResponse`/client | v0.3 | T-v03-03 |
 | `Agent` run/step/think/act | v0.3 | T-v03-04 |
 | Step-grouped trace, max steps, error-as-observation | v0.3 | T-v03-05 |
@@ -221,7 +221,7 @@ The SSE handler is a table tail, not a subscriber: it holds no per-run channel a
 | 1 | No module depends on `main` or on CLI parsing | review plus the rule that every library module has a test that constructs it without arguments |
 | 2 | No module outside `platform` depends on `platform` | from v0.8: a source check that no file under `src/` outside `platform` mentions `platform::`, plus review |
 | 3 | No module outside `platform` depends on Loco or SeaORM, once the platform exists at v0.8 | review now; once the split exists, an inverse dependency check |
-| 4 | Tool contracts take the execution context, so a tool never imports the agent loop | `tools` depends on `context` (types) only; `agent` depends on both |
+| 4 | Tool contracts take the execution context, so a tool never imports the agent loop; `ToolRegistry::run` is the only dispatch path, so a local tool and an MCP proxy are called identically | `tools` depends on `context` (types) only; `agent` depends on both |
 
 Until v0.8 there is one crate, so rules 1–4 are review rules, not build rules. The single mechanical check that exists early is that `cargo test` runs with no server, no database and no network (T-v01-01 and every mock test that follows). When the split happens, rules 2 and 3 become `cargo tree` assertions; ADR 0002 records the split.
 

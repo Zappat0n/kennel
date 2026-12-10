@@ -37,6 +37,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::context::ExecutionContext;
 use crate::tool::{Tool, ToolError, tool_definition};
 
 /// Redirects followed before the fetch gives up. Five hops is the common cap
@@ -75,7 +76,7 @@ impl Tool for HttpFetch {
         tool_definition::<HttpFetchArgs>(self.name(), self.description())
     }
 
-    fn run(&self, args: &Value) -> Result<String, ToolError> {
+    fn run(&self, _ctx: &ExecutionContext, args: &Value) -> Result<String, ToolError> {
         let HttpFetchArgs { url } =
             serde_json::from_value(args.clone()).map_err(|error| ToolError::InvalidArguments {
                 message: error.to_string(),

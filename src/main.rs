@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use kennel::config::{self, Overrides};
-use kennel::context::{Event, ExecutionContext};
+use kennel::context::{Author, ContentItem, Event, ExecutionContext, MessageRole};
 use kennel::llm::{ChatRequest, LlmClient, Message, ToolCall, Usage};
 use kennel::mcp;
 use kennel::registry::ToolRegistry;
@@ -36,6 +36,7 @@ enum Command {
     ToolRun {
         name: String,
         args: String,
+        mcp: Option<McpSpec>,
     },
     ToolsList,
     McpList {
@@ -70,7 +71,7 @@ fn main() -> ExitCode {
             mcp,
         } => ask(&prompt, overrides, trace, mcp),
         Command::ToolSchema(name) => tool_schema(&name),
-        Command::ToolRun { name, args } => tool_run(&name, &args),
+        Command::ToolRun { name, args, mcp } => tool_run(&name, &args, mcp),
         Command::ToolsList => tools_list(),
         Command::McpList { command, name } => mcp_list(&command, name.as_deref()),
         Command::ContextShow(path) => context_show(&path),
@@ -195,20 +196,60 @@ fn parse_ask(args: &[String]) -> Command {
     }
 }
 
-/// `tool schema <name>` and `tool run <name> --args '<json>'` take exactly
-/// those shapes: a missing name, a missing `--args` value or an extra word is a
-/// usage error, not a guess.
+/// `tool schema <name>` takes exactly that shape. `tool run <name> --args
+/// '<json>'` also accepts `--mcp '<cmd>'` and `--name <server>`, parsed exactly
+/// as `ask` parses them, so a remote tool is proven through the same registry
+/// the run uses. A missing name, a missing `--args` value, a missing `--mcp`
+/// value or an extra word is a usage error, not a guess.
 fn parse_tool(args: &[String]) -> Command {
     match args {
         [subcommand, name] if subcommand == "schema" => Command::ToolSchema(name.clone()),
-        [subcommand, name, flag, json] if subcommand == "run" && flag == "--args" => {
-            Command::ToolRun {
-                name: name.clone(),
-                args: json.clone(),
-            }
-        }
+        [subcommand, rest @ ..] if subcommand == "run" => parse_tool_run(rest),
         _ => Command::Usage,
     }
+}
+
+/// Flags may sit on either side of the tool name, matching `ask`; repeated
+/// flags overwrite. `--name` only makes sense with `--mcp`, so it alone is a
+/// usage error.
+fn parse_tool_run(args: &[String]) -> Command {
+    let mut name: Option<String> = None;
+    let mut json: Option<String> = None;
+    let mut mcp_command: Option<String> = None;
+    let mut mcp_name: Option<String> = None;
+    let mut rest = args.iter();
+
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--args" => match rest.next() {
+                Some(value) => json = Some(value.clone()),
+                None => return Command::Usage,
+            },
+            "--mcp" => match rest.next() {
+                Some(value) => mcp_command = Some(value.clone()),
+                None => return Command::Usage,
+            },
+            "--name" => match rest.next() {
+                Some(value) => mcp_name = Some(value.clone()),
+                None => return Command::Usage,
+            },
+            other if other.starts_with('-') => return Command::Usage,
+            other if name.is_none() => name = Some(other.to_owned()),
+            _ => return Command::Usage,
+        }
+    }
+
+    let (Some(name), Some(args)) = (name, json) else {
+        return Command::Usage;
+    };
+
+    let mcp = match (mcp_command, mcp_name) {
+        (Some(command), name) => Some(McpSpec { command, name }),
+        (None, None) => None,
+        (None, Some(_)) => return Command::Usage,
+    };
+
+    Command::ToolRun { name, args, mcp }
 }
 
 /// `tools list` is the whole supported shape; a bare `tools` is a usage error,
@@ -261,6 +302,12 @@ fn parse_context(args: &[String]) -> Command {
     }
 }
 
+/// The run id a fresh context carries. One process is one run, so a v4 UUID is
+/// enough; the v0.8 store allocates its own ids (T-v08-04).
+fn new_run_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 fn tool_schema(name: &str) -> ExitCode {
     let registry = tools::registry();
 
@@ -275,7 +322,11 @@ fn tool_schema(name: &str) -> ExitCode {
     }
 }
 
-fn tool_run(name: &str, args: &str) -> ExitCode {
+/// One call through the same registry and the same context type `ask` uses.
+/// The context is empty: there is no run to fold and no prompt, so only the
+/// fresh run id reaches the tool — a local tool that ignores the context and an
+/// MCP tool that cannot read it behave exactly as they do inside a run.
+fn tool_run(name: &str, args: &str, mcp: Option<McpSpec>) -> ExitCode {
     let parsed: Value = match serde_json::from_str(args) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -287,9 +338,14 @@ fn tool_run(name: &str, args: &str) -> ExitCode {
         }
     };
 
-    let registry = tools::registry();
+    let registry = match build_registry(mcp) {
+        Ok(registry) => registry,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
 
-    match registry.run(name, &parsed) {
+    let context = ExecutionContext::new(new_run_id());
+
+    match registry.run(name, &context, &parsed) {
         Ok(result) => emit(io::stdout(), &result, ExitCode::SUCCESS),
         Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     }
@@ -493,6 +549,19 @@ fn ask(prompt: &str, overrides: Overrides, traced: bool, mcp: Option<McpSpec>) -
     let mut messages = vec![Message::user(prompt)];
     let mut usage = Usage::default();
 
+    // The run's log. `ask` still carries its wire messages by hand at v0.2
+    // speed; the context exists so the tools receive one, and T-v03-04 replaces
+    // the hand-built list with the log itself. The user's input is the first
+    // event, appended before any provider call.
+    let mut context = ExecutionContext::new(new_run_id());
+    context.append_one(
+        Author::User,
+        ContentItem::Message {
+            role: MessageRole::User,
+            content: prompt.to_owned(),
+        },
+    );
+
     for _ in 0..MAX_STEPS {
         trace_line(
             &mut trace,
@@ -555,7 +624,7 @@ fn ask(prompt: &str, overrides: Overrides, traced: bool, mcp: Option<McpSpec>) -
         messages.push(Message::assistant_with_calls(calls.clone()));
 
         for call in calls {
-            let (arguments, result) = execute(&registry, &call);
+            let (arguments, result) = execute(&registry, &context, &call);
 
             // The call and its outcome are one line each on stderr, so stdout
             // stays the answer and its usage. A broken stderr does not fail the
@@ -586,9 +655,16 @@ fn ask(prompt: &str, overrides: Overrides, traced: bool, mcp: Option<McpSpec>) -
 /// failure for this call only: the model receives the error and may correct it.
 /// A valid document is re-serialized compactly so the `[tool]` line stays one
 /// line even when the model sent whitespace.
-fn execute(registry: &ToolRegistry, call: &ToolCall) -> (String, String) {
+fn execute(
+    registry: &ToolRegistry,
+    context: &ExecutionContext,
+    call: &ToolCall,
+) -> (String, String) {
     let (arguments, outcome) = match serde_json::from_str::<Value>(&call.function.arguments) {
-        Ok(args) => (args.to_string(), registry.run(&call.function.name, &args)),
+        Ok(args) => (
+            args.to_string(),
+            registry.run(&call.function.name, context, &args),
+        ),
         Err(error) => (
             call.function.arguments.clone(),
             Err(ToolError::InvalidArguments {

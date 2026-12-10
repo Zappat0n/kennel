@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::context::ExecutionContext;
 use crate::tool::{Tool, ToolError, tool_definition};
 
 /// Nesting allowed before the parser gives up. Every nested parenthesis and
@@ -69,7 +70,7 @@ impl Tool for Calculator {
         tool_definition::<CalculatorArgs>(self.name(), self.description())
     }
 
-    fn run(&self, args: &Value) -> Result<String, ToolError> {
+    fn run(&self, _ctx: &ExecutionContext, args: &Value) -> Result<String, ToolError> {
         let CalculatorArgs { expression } =
             serde_json::from_value(args.clone()).map_err(|error| ToolError::InvalidArguments {
                 message: error.to_string(),

@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::context::ExecutionContext;
 use crate::tool::{Tool, ToolError, tool_definition};
 
 #[derive(Deserialize, JsonSchema)]
@@ -33,7 +34,7 @@ impl Tool for CurrentTime {
         tool_definition::<CurrentTimeArgs>(self.name(), self.description())
     }
 
-    fn run(&self, args: &Value) -> Result<String, ToolError> {
+    fn run(&self, _ctx: &ExecutionContext, args: &Value) -> Result<String, ToolError> {
         let CurrentTimeArgs { timezone } =
             serde_json::from_value(args.clone()).map_err(|error| ToolError::InvalidArguments {
                 message: error.to_string(),
@@ -104,7 +105,10 @@ mod tests {
 
     #[test]
     fn an_unknown_zone_is_a_typed_error() {
-        let message = match CurrentTime.run(&serde_json::json!({ "timezone": "Mars/Base" })) {
+        let message = match CurrentTime.run(
+            &ExecutionContext::new("test"),
+            &serde_json::json!({ "timezone": "Mars/Base" }),
+        ) {
             Err(ToolError::Evaluation { message }) => message,
             other => panic!("expected an evaluation error, got {other:?}"),
         };

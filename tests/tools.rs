@@ -7,6 +7,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{Command, Output};
 
+use kennel::context::ExecutionContext;
 use kennel::registry::ToolRegistry;
 use kennel::tool::{Tool, ToolError};
 use kennel::tools::calculator::Calculator;
@@ -19,7 +20,10 @@ const SCHEMA_LINE: &str = concat!(
 );
 
 fn run(expression: &str) -> Result<String, ToolError> {
-    Calculator.run(&json!({ "expression": expression }))
+    Calculator.run(
+        &ExecutionContext::new("test"),
+        &json!({ "expression": expression }),
+    )
 }
 
 fn evaluation_error(expression: &str) -> String {
@@ -59,7 +63,7 @@ impl Tool for Stub {
         })
     }
 
-    fn run(&self, _args: &Value) -> Result<String, ToolError> {
+    fn run(&self, _ctx: &ExecutionContext, _args: &Value) -> Result<String, ToolError> {
         Ok(self.result.to_owned())
     }
 }
@@ -143,7 +147,7 @@ fn each_malformed_expression_has_its_own_message() {
 
 #[test]
 fn a_missing_argument_field_is_a_typed_invalid_arguments_error() {
-    match Calculator.run(&json!({})) {
+    match Calculator.run(&ExecutionContext::new("test"), &json!({})) {
         Err(ToolError::InvalidArguments { message }) => {
             assert!(message.contains("expression"), "message: {message}");
         }
@@ -321,7 +325,7 @@ fn a_duplicate_registration_is_rejected_and_the_first_tool_kept() {
     assert_eq!(registry.len(), 1);
     assert_eq!(
         registry
-            .run("alpha", &json!({}))
+            .run("alpha", &ExecutionContext::new("test"), &json!({}))
             .expect("the first tool still runs"),
         "first result"
     );
@@ -382,7 +386,9 @@ fn the_allowlist_decides_what_is_resolvable() {
     }
 
     assert!(
-        registry.run("echo", &json!({})).is_err(),
+        registry
+            .run("echo", &ExecutionContext::new("test"), &json!({}))
+            .is_err(),
         "echo is registered but not callable"
     );
     assert_eq!(
@@ -409,7 +415,11 @@ fn an_empty_allowlist_leaves_nothing_callable() {
     assert!(registry.definitions().is_empty());
     assert!(
         registry
-            .run("calculator", &json!({ "expression": "1+1" }))
+            .run(
+                "calculator",
+                &ExecutionContext::new("test"),
+                &json!({ "expression": "1+1" })
+            )
             .is_err()
     );
 
