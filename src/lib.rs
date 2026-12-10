@@ -5,6 +5,7 @@ pub mod context;
 pub mod llm;
 pub mod mcp;
 pub mod registry;
+pub mod request;
 pub mod tool;
 pub mod tools;
 pub mod trace;
