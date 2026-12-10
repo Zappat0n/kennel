@@ -1,0 +1,22 @@
+---
+source: tests/tools.rs
+expression: Calculator.definition()
+---
+{
+  "type": "function",
+  "function": {
+    "name": "calculator",
+    "description": "Evaluate an arithmetic expression",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "expression": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "expression"
+      ]
+    }
+  }
+}
