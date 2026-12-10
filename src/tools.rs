@@ -1,29 +1,22 @@
-//! The tools built into v0.2.
+//! The tools built into v0.2, behind one registry.
 //!
-//! One name, one implementation, reached through [`definition`] and [`run`].
-//! The registry, its allowlist and the duplicate-name rejection arrive with
-//! T-v02-02; until then this is the one lookup path the CLI uses.
+//! [`registry`] is the only construction path: the CLI and, from T-v02-03, the
+//! agent loop resolve every name through [`ToolRegistry::get`]. One built-in
+//! tool today; the network and time tools join at T-v02-05.
 
 pub mod calculator;
 
-use serde_json::Value;
-
-use crate::tool::{Tool, ToolError};
+use crate::registry::ToolRegistry;
 use crate::tools::calculator::Calculator;
 
-fn lookup(name: &str) -> Result<Calculator, ToolError> {
-    match name {
-        "calculator" => Ok(Calculator),
-        other => Err(ToolError::UnknownTool {
-            name: other.to_owned(),
-        }),
-    }
-}
+pub fn registry() -> ToolRegistry {
+    let mut registry = ToolRegistry::new();
 
-pub fn definition(name: &str) -> Result<Value, ToolError> {
-    lookup(name).map(|tool| tool.definition())
-}
+    // The name is a compile-time constant on a built-in, so a failure here is
+    // a programming error, not something a caller can recover from.
+    registry
+        .register(Box::new(Calculator))
+        .expect("the built-in calculator registers once");
 
-pub fn run(name: &str, args: &Value) -> Result<String, ToolError> {
-    lookup(name)?.run(args)
+    registry
 }

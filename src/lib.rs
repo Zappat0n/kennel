@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod llm;
+pub mod registry;
 pub mod tool;
 pub mod tools;
 pub mod trace;
