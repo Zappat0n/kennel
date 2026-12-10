@@ -318,7 +318,7 @@ The runtime, HTTP client, serialization, MCP and sandbox rows are used from v0.1
 | ORM / migrations (v0.8) | SeaORM 2.0 via Loco |
 | Store / queue / cache (v0.8) | SQLite (WAL) + Loco SQLite queue + database cache |
 | Runtime | tokio, reqwest, serde, schemars |
-| MCP | `rmcp` |
+| MCP | hand-written stdio JSON-RPC 2.0 client in `src/mcp.rs` (v0.2–v0.7); replaced by `rmcp` for stdio + HTTP at T-v08-09 ([ADR 0004](adr/0004-mcp-client.md)) |
 | Sandbox | `wasmtime` + WASI |
 | Telemetry | `tracing` + OTLP exporter (feature-gated) |
 | Embeddings | OpenAI-compatible `/embeddings` endpoint |
@@ -382,13 +382,13 @@ Every version below is **usable on its own** and tagged. The order is a dependen
 | Version | Ships | Gate |
 |---|---|---|
 | v0.1 | binary `kennel`, config/secrets, one OpenAI-compatible chat call, `kennel ask "<prompt>"` printing the answer and token usage | `kennel ask "What is 2 + 2?"` prints `4` and a `tokens: prompt=… completion=…` line |
-| v0.2 | tool definition + JSON schema, built-in tools, tool-call round trip, MCP client | `kennel ask "What is 1234 * 5678? Use the calculator."` prints the `calculator` call, `7006652`, then the answer |
+| v0.2 | tool definition + JSON schema, built-in tools, tool-call round trip, stdio MCP client | `kennel ask "What is 1234 * 5678? Use the calculator."` prints the `calculator` call, `7006652`, then the answer |
 | v0.3 | `ExecutionContext`, event log, ReAct loop, CLI trace, max-steps and error-as-observation | `kennel ask "<multi-step question>" --trace` prints at least three ordered steps and one final answer |
 | v0.4 | RAG: ingest, chunk, embed, cosine + FTS fallback, citations | `kennel ask "<question from the corpus>" --corpus fixtures/corpus` prints an answer citing `file#chunk` |
 | v0.5 | sessions, context strategies, long-term memory | `kennel ask --session demo "What is my name?"` prints the name after a fresh process |
 | v0.6 | plan and reflect tools | `kennel ask "<task>" --plan --reflect --trace` prints the plan and a recovered failure |
 | v0.7 | sandbox, workspace, skills | `kennel sandbox run fixtures/wordcount.wasm --input '{"text":"a b c"}'` prints the result and `fuel_used=…` |
-| v0.8 | multi-agent workflows + **platform begins**: persistence, run/event store, dashboard, auth, budgets, approvals, schedules | `kennel runs tree <parent-id>` prints the parent run and its three children |
+| v0.8 | multi-agent workflows + **platform begins**: persistence, run/event store, dashboard, auth, budgets, approvals, schedules, HTTP MCP transport | `kennel runs tree <parent-id>` prints the parent run and its three children |
 | v0.9 | datasets, rubrics, LLM judge, regression gate | `kennel eval gate --dataset smoke --version 3 --min-score 0.8` exits 1 and names the failing case |
 | v1.0 | retention, container, backup, soak, hardening | `kennel soak --hours 24` prints `soak ok` with peak RSS inside the budget; `kennel backup restore --verify` prints `checksum ok` |
 
