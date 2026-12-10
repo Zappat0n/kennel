@@ -2,9 +2,10 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use kennel::agent::{Agent, AgentEvent};
 use kennel::config::{self, Overrides};
-use kennel::context::{Author, ContentItem, Event, ExecutionContext, MessageRole, ToolStatus};
-use kennel::llm::{LlmClient, Usage};
+use kennel::context::{ContentItem, Event, ExecutionContext, MessageRole};
+use kennel::llm::LlmClient;
 use kennel::mcp;
 use kennel::registry::ToolRegistry;
 use kennel::request::LlmRequest;
@@ -18,7 +19,7 @@ const CHECK_PROMPT: &str = "Reply with the single word: ok";
 /// A run may ask the provider at most this many times. A model that keeps
 /// calling tools without answering is stopped here rather than looping forever;
 /// the cap becomes `--max-steps` at v0.3 (T-v03-05).
-const MAX_STEPS: usize = 8;
+const MAX_STEPS: u32 = 8;
 
 enum Command {
     Version,
@@ -559,13 +560,13 @@ fn build_registry(server: Option<McpSpec>) -> Result<ToolRegistry, String> {
     Ok(registry)
 }
 
-/// The bounded tool loop.
+/// `kennel ask` is a thin caller of [`Agent`]: it resolves the provider, builds
+/// the registry, runs the loop and renders the events the loop reports.
 ///
-/// One request carries the whole message list and the tool definitions. A
-/// response with no tool calls and text is the answer; a response with calls is
-/// executed, appended as an assistant turn plus one `tool` turn per call, and
-/// sent again. A failed call is an observation the model may recover from, so
-/// only a provider failure or the step cap ends the run early.
+/// The rendering here is the pre-Agent one on purpose — one `[tool]` line per
+/// call on stderr and the answer plus one `tokens:` line on stdout, with the
+/// numbered `[trace]` phases under `--trace`. T-v03-05 replaces the trace and the
+/// terminal status; this task moves the loop only.
 fn ask(prompt: &str, overrides: Overrides, traced: bool, mcp: Option<McpSpec>) -> ExitCode {
     let config = match config::resolve(overrides) {
         Ok(config) => config,
@@ -574,12 +575,10 @@ fn ask(prompt: &str, overrides: Overrides, traced: bool, mcp: Option<McpSpec>) -
 
     let mut trace = traced.then(|| Trace::new(io::stderr()));
 
-    trace_line(&mut trace, "run.started", &format!("input={prompt:?}"));
-
     let client = match LlmClient::new(&config) {
         Ok(client) => client,
         Err(error) => {
-            trace_line(&mut trace, "run.finished", "status=failed");
+            trace_not_started(&mut trace, prompt);
             return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
         }
     };
@@ -587,176 +586,84 @@ fn ask(prompt: &str, overrides: Overrides, traced: bool, mcp: Option<McpSpec>) -
     let registry = match build_registry(mcp) {
         Ok(registry) => registry,
         Err(error) => {
-            trace_line(&mut trace, "run.finished", "status=failed");
+            trace_not_started(&mut trace, prompt);
             return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
         }
     };
 
-    let definitions = registry.definitions();
-    let mut usage = Usage::default();
+    let agent = Agent::new("agent", Vec::new(), config.model, registry, MAX_STEPS);
 
-    // The run's log is the only source of the request's contents. The user's
-    // input is the first event, appended before any provider call; each response
-    // and its tool results are appended as they happen, so the next request is a
-    // fold of what already occurred. T-v03-04 replaces this loop with `Agent`.
-    let mut context = ExecutionContext::new(new_run_id());
-    context.append_one(
-        Author::User,
-        ContentItem::Message {
-            role: MessageRole::User,
-            content: prompt.to_owned(),
-        },
-    );
-
-    for _ in 0..MAX_STEPS {
-        let contents: Vec<ContentItem> = context
-            .events()
-            .iter()
-            .flat_map(|event| event.content.iter().cloned())
-            .collect();
-        let mut request = LlmRequest::new(config.model.clone(), contents);
-        request.tools = definitions.clone();
-
-        let wire = request.wire();
-
-        trace_line(
-            &mut trace,
-            "provider.request",
-            &format!("model={} messages={}", config.model, wire.messages.len()),
-        );
-
-        let response = client.chat(&wire);
-
-        if let Some(error) = response.error {
-            trace_line(&mut trace, "run.finished", "status=failed");
-            return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
+    let mut on_event = |event: AgentEvent<'_>| match event {
+        AgentEvent::RunStarted { input } => {
+            trace_line(&mut trace, "run.started", &format!("input={input:?}"));
         }
-
-        // The run's totals span every request, so the printed line is the sum
-        // for the run and not just the last call's usage.
-        usage.prompt_tokens += response.usage.prompt_tokens;
-        usage.completion_tokens += response.usage.completion_tokens;
-
-        trace_line(
-            &mut trace,
-            "provider.response",
-            &format!(
-                "tokens={}/{} finish={}",
-                response.usage.prompt_tokens,
-                response.usage.completion_tokens,
-                response.finish_reason.as_deref().unwrap_or("unknown"),
-            ),
-        );
-
-        let mut text: Option<String> = None;
-        let mut calls: Vec<(String, String, Value)> = Vec::new();
-
-        for item in &response.content {
-            match item {
-                ContentItem::Message {
-                    role: MessageRole::Assistant,
-                    content,
-                } => {
-                    text.get_or_insert_with(|| content.clone());
-                }
-                ContentItem::ToolCall {
-                    tool_call_id,
-                    name,
-                    arguments,
-                } => calls.push((tool_call_id.clone(), name.clone(), arguments.clone())),
-                _ => {}
-            }
-        }
-
-        // The response is one agent event whether it carries text, calls, or
-        // both, which is what makes the assistant turn one wire message.
-        if !response.content.is_empty() {
-            context.append(Author::Agent, response.content.clone());
-        }
-
-        if calls.is_empty() {
-            // No calls but no text either: there is nothing to print, so ask
-            // again rather than treating an empty string as the answer. The
-            // step cap still bounds the run.
-            let Some(text) = text else {
-                continue;
-            };
-
-            trace_line(&mut trace, "run.finished", "status=ok");
-
-            let total = usage.prompt_tokens + usage.completion_tokens;
-            let report = format!(
-                "{}\ntokens: prompt={} completion={} total={total}",
-                text.trim_end_matches('\n'),
-                usage.prompt_tokens,
-                usage.completion_tokens,
+        AgentEvent::ProviderRequest { model, messages } => {
+            trace_line(
+                &mut trace,
+                "provider.request",
+                &format!("model={model} messages={messages}"),
             );
-
-            return emit(io::stdout(), &report, ExitCode::SUCCESS);
         }
-
-        let mut results = Vec::with_capacity(calls.len());
-
-        for (tool_call_id, name, arguments) in calls {
-            // Only a JSON object is a usable call. Anything else still reached
-            // us as a call the provider made, so it is answered with an error
-            // observation and the tool is never invoked; the model may correct
-            // the arguments on the next turn.
-            if let Value::Object(_) = &arguments {
-                let displayed = arguments.to_string();
-                let outcome = registry.run(&name, &context, &arguments);
-                let (status, observation) = match outcome {
-                    Ok(result) => (ToolStatus::Success, result),
-                    Err(error) => (ToolStatus::Error, format!("error: {error}")),
-                };
-
-                // The call and its outcome are one line each on stderr, so
-                // stdout stays the answer and its usage. A broken stderr does
-                // not fail the run, matching the trace.
-                let _ = writeln!(io::stderr(), "[tool] {name} {displayed} -> {observation}");
-
-                results.push(ContentItem::ToolResult {
-                    tool_call_id,
-                    name,
-                    status,
-                    content: vec![observation],
-                });
-
-                continue;
-            }
-
-            let raw = match &arguments {
-                Value::String(raw) => raw.clone(),
-                other => other.to_string(),
-            };
-            let detail = serde_json::from_str::<Value>(&raw).err().map_or_else(
-                || "arguments must be a JSON object".to_owned(),
-                |error| error.to_string(),
+        AgentEvent::ProviderResponse { usage, finish } => {
+            trace_line(
+                &mut trace,
+                "provider.response",
+                &format!(
+                    "tokens={}/{} finish={}",
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    finish.unwrap_or("unknown"),
+                ),
             );
-            let observation = format!("invalid arguments: {detail}");
-
-            let _ = writeln!(io::stderr(), "[tool] {name} {raw} -> error: {observation}");
-
-            results.push(ContentItem::ToolResult {
-                tool_call_id,
-                name,
-                status: ToolStatus::Error,
-                content: vec![observation],
-            });
         }
+        // The call and its outcome are one line each on stderr, so stdout stays
+        // the answer and its usage. A broken stderr does not fail the run,
+        // matching the trace.
+        AgentEvent::ToolFinished {
+            name,
+            args,
+            observation,
+        } => {
+            let _ = writeln!(io::stderr(), "[tool] {name} {args} -> {observation}");
+        }
+        AgentEvent::RunFinished { status } => {
+            trace_line(&mut trace, "run.finished", &format!("status={status}"));
+        }
+    };
 
-        // The results are a second agent event in the same step, so the next
-        // request carries them as `tool`-role messages.
-        context.append(Author::Agent, results);
+    let outcome = agent.run(&client, prompt, &mut on_event);
+
+    // A provider failure is one `error:` line and exit 1. The run already
+    // reported its failed outcome through the callback.
+    if let Some(error) = outcome.error {
+        return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
     }
 
-    trace_line(&mut trace, "run.finished", "status=failed");
+    let Some(output) = outcome.output else {
+        return emit(
+            io::stderr(),
+            &format!("error: tool loop did not finish within {MAX_STEPS} steps"),
+            ExitCode::from(1),
+        );
+    };
 
-    emit(
-        io::stderr(),
-        &format!("error: tool loop did not finish within {MAX_STEPS} steps"),
-        ExitCode::from(1),
-    )
+    let total = outcome.usage.prompt_tokens + outcome.usage.completion_tokens;
+    let report = format!(
+        "{}\ntokens: prompt={} completion={} total={total}",
+        output.trim_end_matches('\n'),
+        outcome.usage.prompt_tokens,
+        outcome.usage.completion_tokens,
+    );
+
+    emit(io::stdout(), &report, ExitCode::SUCCESS)
+}
+
+/// The trace `Agent::run` would have written if it had started. A client or
+/// registry that fails before the first provider call still shows the run's
+/// input and its failed outcome, as the pre-Agent loop did.
+fn trace_not_started(trace: &mut Option<Trace<io::Stderr>>, prompt: &str) {
+    trace_line(trace, "run.started", &format!("input={prompt:?}"));
+    trace_line(trace, "run.finished", "status=failed");
 }
 
 /// A trace line never fails the run: a broken stderr has nowhere to report the

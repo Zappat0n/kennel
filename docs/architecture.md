@@ -117,7 +117,7 @@ Everything is planned. Nothing is shipped.
 
 ## 3. Run lifecycle
 
-**Built at:** v0.8. Before that a "run" is one process with three outcomes — `ok`, `max_steps`, `failed` — printed to the terminal.
+**Built at:** v0.8. Before that a "run" is one process with three outcomes — `ok`, `max_steps`, `failed` — printed to the terminal. At v0.3 the `Agent` owns that process's loop: `run` appends the user's input, calls `step` until the folded log yields a final answer or the cap stops it, and reports each phase through a callback; the CLI only renders what it reports (T-v03-04).
 
 Statuses: `queued`, `running`, `waiting_approval`, `succeeded`, `failed`, `cancelled`, `budget_exceeded`, `timed_out`, `max_steps`. The last six are terminal.
 
@@ -196,7 +196,7 @@ A run is the fold, in `seq` order, of its events into an `ExecutionContext` (FR-
 - `final_result` — the assistant `Message` of the last event whose content holds neither a `ToolCall` nor a `ToolResult`. An event carrying text *and* a call is a working turn, never the answer.
 - `state` — empty at v0.3. The plan and other state maps arrive with the tasks that own them (T-v06-01, T-v06-02); spend arrives with T-v05-02.
 
-This fold is the only source of truth for resume; there is no serializer for the context and no side table it depends on. The provider request is rebuilt from the folded context by the context builder (T-v05-01), which is a pure function — what was sent is derivable, not stored (principle 3).
+This fold is the only source of truth for resume; there is no serializer for the context and no side table it depends on. The `Agent` derives each step's request from the fold and appends the response and its tool results through `ExecutionContext::append`; it holds no request of its own. The provider request is rebuilt from the folded context by the context builder (T-v05-01), which is a pure function — what was sent is derivable, not stored (principle 3).
 
 A resumed run (after approval, cancel-check, or crash recovery) continues the same log: the next append takes `MAX(seq) + 1`. That allocation and its `UNIQUE (run_id, seq)` guard are the v0.8 store's behaviour (T-v08-04); the in-memory `append` uses `events.len() + 1`, which is the same rule for a log that starts at 1. A resume never starts a new sequence and never re-emits events it already has.
 
