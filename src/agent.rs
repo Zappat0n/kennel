@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::context::{Author, ContentItem, ExecutionContext, MessageRole, ToolStatus};
 use crate::llm::{LlmClient, ProviderError, Usage};
 use crate::registry::ToolRegistry;
-use crate::request::LlmRequest;
+use crate::request::{LlmRequest, ToolChoice};
 
 /// One agent: its identity, its instructions, the model it talks to, the tools
 /// it may call and the cap that bounds a run.
@@ -31,6 +31,10 @@ pub struct Agent {
     pub tools: ToolRegistry,
     /// The provider is asked at most this many times in one run.
     pub max_steps: u32,
+    /// The name of the tool whose successful call is the run's answer. `None`
+    /// keeps the free-text rule; `Some(name)` is structured output: the run ends
+    /// only on a successful result from that tool, never on text alone.
+    pub output_tool: Option<String>,
 }
 
 /// How a run ended. The terminal status the CLI prints, and the value a caller
@@ -127,7 +131,17 @@ impl Agent {
             model: model.into(),
             tools,
             max_steps,
+            output_tool: None,
         }
+    }
+
+    /// Declares the tool whose successful call carries a structured answer.
+    /// Every request then forces `tool_choice=required`, and the run ends only
+    /// when that tool returns successfully (T-v03-06).
+    pub fn with_output_tool(mut self, name: impl Into<String>) -> Self {
+        self.output_tool = Some(name.into());
+
+        self
     }
 
     /// Runs the loop on a fresh log and returns its outcome. The log starts with
@@ -137,6 +151,10 @@ impl Agent {
     /// — no text and no calls — does not advance it. The iteration count is the
     /// same bound expressed in provider calls, which is what the cap means, so a
     /// provider returning empty turns still stops instead of looping.
+    ///
+    /// The loop's stopping condition is [`Self::final_output`]: free assistant
+    /// text when no output tool is configured, and only a successful result from
+    /// that tool when one is (T-v03-06).
     pub fn run(
         &self,
         client: &LlmClient,
@@ -155,7 +173,7 @@ impl Agent {
         let mut usage = Usage::default();
         let mut iterations: u32 = 0;
 
-        while context.final_result().is_none()
+        while self.final_output(&context).is_none()
             && context.current_step() < self.max_steps
             && iterations < self.max_steps
         {
@@ -177,7 +195,7 @@ impl Agent {
             }
         }
 
-        match context.final_result().map(str::to_owned) {
+        match self.final_output(&context).map(str::to_owned) {
             Some(output) => {
                 on_event(AgentEvent::RunFinished {
                     status: RunStatus::Ok,
@@ -213,13 +231,41 @@ impl Agent {
         }
     }
 
+    /// The answer the run's loop tests against, and the one the outcome carries.
+    ///
+    /// With no output tool this is [`ExecutionContext::final_result`]: the last
+    /// assistant text. With one, only a successful result from that tool counts,
+    /// so a free-text turn never ends the run and text that arrives alongside a
+    /// tool call is never mistaken for the answer.
+    fn final_output<'a>(&self, context: &'a ExecutionContext) -> Option<&'a str> {
+        let Some(name) = self.output_tool.as_deref() else {
+            return context.final_result();
+        };
+
+        context
+            .events()
+            .iter()
+            .rev()
+            .flat_map(|event| event.content.iter().rev())
+            .find_map(|item| match item {
+                ContentItem::ToolResult {
+                    name: tool,
+                    status: ToolStatus::Success,
+                    content,
+                    ..
+                } if tool == name => content.first().map(String::as_str),
+                _ => None,
+            })
+    }
+
     /// One step: build the request from the flattening of the log, think, append
     /// the assistant turn, act on each call, append the results. Returns the
     /// provider error that ended the step, if any.
     ///
     /// The caller owns `usage` so the run's totals span every request. The
-    /// request's `tool_choice` is left `None` so the wire bytes stay what they
-    /// were before this type existed.
+    /// request's `tool_choice` is left `None` unless a structured-output tool is
+    /// configured, which forces `required`: the model must call a tool rather
+    /// than answer in free text.
     pub fn step(
         &self,
         client: &LlmClient,
@@ -236,6 +282,10 @@ impl Agent {
         let mut request = LlmRequest::new(self.model.clone(), contents);
         request.instructions = self.instructions.clone();
         request.tools = self.tools.definitions();
+
+        if self.output_tool.is_some() {
+            request.tool_choice = Some(ToolChoice::Required);
+        }
 
         let wire = request.wire();
 
@@ -276,7 +326,9 @@ impl Agent {
         }
 
         let step = context.current_step();
-        let final_answer = calls.is_empty() && has_text;
+        // A text-only turn is the free-text answer only when no output tool is
+        // configured; with one, the run continues until its call succeeds.
+        let final_answer = self.output_tool.is_none() && calls.is_empty() && has_text;
 
         on_event(AgentEvent::ProviderResponse {
             step,

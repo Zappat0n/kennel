@@ -5,6 +5,7 @@
 
 use std::process::{Command, Output};
 
+use kennel::tools::final_answer::FinalAnswer;
 use mockito::{Matcher, Server};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -19,6 +20,9 @@ const TOOL_ARGUMENTS: &str = r#"{"expression":"1234*5678"}"#;
 const CHAT_TOOL_CALL: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"1234*5678\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":200,"completion_tokens":10,"total_tokens":210}}"#;
 /// The answer after the tool ran, usage 14/21.
 const CHAT_TOOL_ANSWER: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"7006652"},"finish_reason":"stop"}],"usage":{"prompt_tokens":14,"completion_tokens":21,"total_tokens":35}}"#;
+/// A structured run's only turn: the answer arrives as a `final_answer` call.
+const FINAL_ANSWER_ARGS: &str = r#"{"sentiment":"positive","confidence":0.92}"#;
+const CHAT_FINAL_ANSWER: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"final_answer","arguments":"{\"sentiment\":\"positive\",\"confidence\":0.92}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":40,"completion_tokens":8,"total_tokens":48}}"#;
 const ERROR_401: &str = include_str!("fixtures/openai/error_401.json");
 const SECRET: &str = "sk-trace-DO-NOT-PRINT";
 
@@ -58,6 +62,37 @@ fn request_body(messages: Value) -> Value {
         "model": "test-model",
         "messages": messages,
         "tools": kennel::tools::registry().definitions(),
+    })
+}
+
+/// The absolute path of the structured-output fixture, so the child process
+/// finds it whatever its working directory.
+fn sentiment_schema_path() -> String {
+    concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/sentiment.schema.json"
+    )
+    .to_owned()
+}
+
+/// The exact body a `--output` run sends: the built-ins plus the dynamic
+/// `final_answer` definition, with the forced tool choice.
+fn structured_request_body(messages: Value) -> Value {
+    let schema: Value = serde_json::from_str(include_str!("fixtures/sentiment.schema.json"))
+        .expect("the fixture is a JSON Schema object");
+    let mut registry = kennel::tools::registry();
+
+    registry
+        .register(Box::new(
+            FinalAnswer::new(schema).expect("the fixture schema compiles"),
+        ))
+        .expect("final_answer registers once");
+
+    json!({
+        "model": "test-model",
+        "messages": messages,
+        "tools": registry.definitions(),
+        "tool_choice": "required",
     })
 }
 
@@ -709,6 +744,120 @@ fn max_steps_zero_is_a_usage_error_and_makes_no_request() {
 
     let output = run(kennel(&dir)
         .args([PROMPT, "--max-steps", "0"])
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert_eq!(output.status.code(), Some(2), "exit: {}", output.status);
+    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+    assert!(
+        stderr(&output).contains("Usage"),
+        "stderr: {:?}",
+        stderr(&output)
+    );
+}
+
+/// T-v03-06's CLI mock: `--output` adds the `final_answer` tool built from the
+/// schema and forces `tool_choice=required`; the accepted payload is the answer.
+#[test]
+fn output_prints_the_validated_json_and_forces_the_final_answer_tool() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let body = structured_request_body(json!([{"role": "user", "content": PROMPT}]));
+    let mock = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::Json(body))
+        .expect(1)
+        .with_status(200)
+        .with_body(CHAT_FINAL_ANSWER)
+        .create();
+
+    let output = run(kennel(&dir)
+        .arg(PROMPT)
+        .arg("--output")
+        .arg(sentiment_schema_path())
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "answer: {FINAL_ANSWER_ARGS}\ntokens: prompt=40 completion=8 total=48\nstatus=ok steps=1\n"
+        )
+    );
+    assert_eq!(
+        stderr(&output),
+        format!("[tool] final_answer {FINAL_ANSWER_ARGS} -> {FINAL_ANSWER_ARGS}\n")
+    );
+}
+
+/// A schema file that is not there is a usage error raised before the provider
+/// is contacted: one `error:` line, no answer, no request.
+#[test]
+fn output_with_a_missing_schema_file_exits_2_and_makes_no_request() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let mock = server.mock("POST", "/chat/completions").expect(0).create();
+
+    let output = run(kennel(&dir)
+        .arg(PROMPT)
+        .args(["--output", "no-such-schema.json"])
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert_eq!(output.status.code(), Some(2), "exit: {}", output.status);
+    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+
+    let stderr = stderr(&output);
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
+    assert!(
+        stderr.starts_with("error: cannot read no-such-schema.json"),
+        "stderr: {stderr:?}"
+    );
+}
+
+/// A file that is not a JSON Schema is also rejected before any request.
+#[test]
+fn output_with_an_invalid_schema_exits_2_and_makes_no_request() {
+    let dir = workspace();
+    std::fs::write(dir.path().join("bad.schema.json"), r#"{"type":"nonsense"}"#)
+        .expect("the invalid schema is written");
+    let mut server = Server::new();
+    let mock = server.mock("POST", "/chat/completions").expect(0).create();
+
+    let output = run(kennel(&dir)
+        .arg(PROMPT)
+        .args(["--output", "bad.schema.json"])
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert_eq!(output.status.code(), Some(2), "exit: {}", output.status);
+    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+
+    let stderr = stderr(&output);
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
+    assert!(
+        stderr.starts_with("error: invalid schema bad.schema.json"),
+        "stderr: {stderr:?}"
+    );
+}
+
+#[test]
+fn output_without_a_value_is_a_usage_error() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let mock = server.mock("POST", "/chat/completions").expect(0).create();
+
+    let output = run(kennel(&dir)
+        .args([PROMPT, "--output"])
         .env("KENNEL_BASE_URL", server.url())
         .env("KENNEL_API_KEY", "test")
         .env("KENNEL_MODEL", "test-model"));
