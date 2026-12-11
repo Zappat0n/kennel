@@ -19,6 +19,8 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,6 +38,16 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Milliseconds, read once at connect time so the tests can use 500.
 pub const TIMEOUT_ENV: &str = "KENNEL_MCP_TIMEOUT_MS";
+
+/// How long [`reap_group`] waits for a killed grandchild to finish exiting.
+#[cfg(target_os = "linux")]
+const REAP_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Poll interval inside [`reap_group`]; a `SIGKILL`ed process exits in
+/// microseconds, so this is only a backstop against a process stuck in the
+/// kernel.
+#[cfg(target_os = "linux")]
+const REAP_INTERVAL: Duration = Duration::from_millis(1);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum McpError {
@@ -135,6 +147,10 @@ impl McpClient {
                 "the server name is empty; pass --name".to_owned(),
             ));
         }
+
+        // Before the spawn: the setting governs what happens to descendants
+        // whose parent dies, and that can happen at any point after this.
+        become_subreaper();
 
         let mut child = shell_command(command)
             .stdin(Stdio::piped())
@@ -335,7 +351,8 @@ fn shell_command(command: &str) -> Command {
     shell
 }
 
-/// Kills everything the server started, then reaps the shell.
+/// Kills everything the server started, then reaps the shell and any command
+/// the shell forked.
 ///
 /// A negative pid means "this process group" to `kill(2)`, and the group is the
 /// one [`shell_command`] created, so the signal cannot reach a group kennel did
@@ -346,18 +363,74 @@ fn terminate(child: &mut Option<Child>) {
         return;
     };
 
-    let pid = child.id() as i32;
+    let group = child.id() as i32;
 
     // SAFETY: `kill(2)` is called with a group id kennel created by spawning
     // the shell with `process_group(0)`; the signal is `SIGKILL` and no memory
     // is shared with the callee.
     #[cfg(unix)]
     unsafe {
-        libc::kill(-pid, libc::SIGKILL);
+        libc::kill(-group, libc::SIGKILL);
     }
 
     let _ = child.kill();
     let _ = child.wait();
+
+    // A forked command is an orphan, not a child, so `wait` above cannot reap
+    // it; on Linux it was reparented to kennel by `become_subreaper`, and until
+    // it is reaped `kill -0` still reports it as running.
+    #[cfg(target_os = "linux")]
+    reap_group(group);
+}
+
+/// Makes kennel the reaper for descendants whose parent dies.
+///
+/// Without it an orphaned grandchild is reparented to PID 1, which may not reap
+/// it: the process is dead but survives as a zombie, and `kill -0 <pid>`
+/// succeeds on a zombie. Linux only — elsewhere the system reaps adopted
+/// children promptly.
+///
+/// Consequence: any future descendant of kennel that outlives its parent
+/// arrives here as a child and must be waited on. Today the only child is the
+/// MCP server's shell.
+#[cfg(target_os = "linux")]
+fn become_subreaper() {
+    // SAFETY: `prctl(PR_SET_CHILD_SUBREAPER, …)` takes one integer flag and
+    // three ignored scalar arguments; it touches no memory of ours.
+    unsafe {
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn become_subreaper() {}
+
+/// Reaps every child left in `pgid`, up to [`REAP_TIMEOUT`].
+///
+/// `waitpid` with a negative pid waits on that process group only, so a child
+/// kennel did not start is never stolen. `ECHILD` means the group is empty and
+/// a `0` means something in it is still exiting, which is bounded by `SIGKILL`.
+#[cfg(target_os = "linux")]
+fn reap_group(pgid: i32) {
+    let deadline = Instant::now() + REAP_TIMEOUT;
+
+    loop {
+        // SAFETY: `waitpid` is called with a negative pid for a group kennel
+        // created; a null status pointer discards the exit status.
+        let reaped = unsafe { libc::waitpid(-pgid, std::ptr::null_mut(), libc::WNOHANG) };
+
+        if reaped < 0 {
+            return;
+        }
+
+        if reaped == 0 {
+            if Instant::now() >= deadline {
+                return;
+            }
+
+            thread::sleep(REAP_INTERVAL);
+        }
+    }
 }
 
 fn spawn_reader(stdout: ChildStdout) -> Receiver<ReaderEvent> {

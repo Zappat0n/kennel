@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::process::{Command, Output};
 use std::rc::Rc;
 
-use kennel::agent::{Agent, AgentEvent, AgentOutcome};
+use kennel::agent::{Agent, AgentEvent, AgentOutcome, RunStatus};
 use kennel::config::{Config, ENV_API_KEY, Source};
 use kennel::context::{Author, ContentItem, ExecutionContext, MessageRole, ToolStatus};
 use kennel::llm::LlmClient;
@@ -65,44 +65,45 @@ fn step_mock(server: &mut Server, messages: Value, body: &str) -> mockito::Mock 
 }
 
 /// The callback's borrowed views, copied so the test can inspect them after the
-/// run returned.
+/// run returned. The step is carried on every loop event, so this is what the
+/// trace renders without the loop doing any formatting.
 #[derive(Debug, PartialEq, Eq)]
 enum Recorded {
-    Started(String),
-    Request(String, usize),
-    Response(u32, u32, Option<String>),
-    Tool(String, String, String),
-    Finished(String),
+    Response(u32, bool),
+    Call(u32, String, String),
+    Result(u32, String, String, ToolStatus, String),
+    Finished(RunStatus),
 }
 
 fn recorder(events: &mut Vec<Recorded>) -> impl FnMut(AgentEvent<'_>) + '_ {
     move |event| match event {
-        AgentEvent::RunStarted { input } => events.push(Recorded::Started(input.to_owned())),
-        AgentEvent::ProviderRequest { model, messages } => {
-            events.push(Recorded::Request(model.to_owned(), messages));
+        AgentEvent::ProviderResponse {
+            step, final_answer, ..
+        } => events.push(Recorded::Response(step, final_answer)),
+        AgentEvent::ToolCall { step, name, args } => {
+            events.push(Recorded::Call(step, name.to_owned(), args.to_owned()));
         }
-        AgentEvent::ProviderResponse { usage, finish } => events.push(Recorded::Response(
-            usage.prompt_tokens,
-            usage.completion_tokens,
-            finish.map(str::to_owned),
-        )),
-        AgentEvent::ToolFinished {
+        AgentEvent::ToolResult {
+            step,
             name,
             args,
+            status,
             observation,
-        } => events.push(Recorded::Tool(
+        } => events.push(Recorded::Result(
+            step,
             name.to_owned(),
             args.to_owned(),
+            status,
             observation.to_owned(),
         )),
-        AgentEvent::RunFinished { status } => events.push(Recorded::Finished(status.to_owned())),
+        AgentEvent::RunFinished { status } => events.push(Recorded::Finished(status)),
     }
 }
 
-fn requests(events: &[Recorded]) -> usize {
+fn responses(events: &[Recorded]) -> usize {
     events
         .iter()
-        .filter(|event| matches!(event, Recorded::Request(..)))
+        .filter(|event| matches!(event, Recorded::Response(..)))
         .count()
 }
 
@@ -142,8 +143,9 @@ fn a_text_answer_run_stops_after_one_step() {
 
     mock.assert();
     assert_eq!(outcome.output.as_deref(), Some("ok"));
+    assert_eq!(outcome.partial_output, None);
     assert_eq!(outcome.error, None);
-    assert!(!outcome.stopped_at_cap);
+    assert_eq!(outcome.status, RunStatus::Ok);
     assert_eq!(outcome.usage.prompt_tokens, 5);
     assert_eq!(outcome.usage.completion_tokens, 2);
     assert_eq!(outcome.context.current_step(), 1);
@@ -164,10 +166,8 @@ fn a_text_answer_run_stops_after_one_step() {
     assert_eq!(
         events,
         vec![
-            Recorded::Started(PROMPT.to_owned()),
-            Recorded::Request("test-model".to_owned(), 1),
-            Recorded::Response(5, 2, Some("stop".to_owned())),
-            Recorded::Finished("ok".to_owned()),
+            Recorded::Response(1, true),
+            Recorded::Finished(RunStatus::Ok),
         ]
     );
 }
@@ -208,25 +208,34 @@ fn a_tool_call_then_an_answer_is_two_steps() {
     first.assert();
     second.assert();
     assert_eq!(outcome.output.as_deref(), Some("42"));
+    assert_eq!(outcome.partial_output, None);
     assert_eq!(outcome.error, None);
-    assert!(!outcome.stopped_at_cap);
+    assert_eq!(outcome.status, RunStatus::Ok);
     assert_eq!(outcome.usage.prompt_tokens, 214);
     assert_eq!(outcome.usage.completion_tokens, 31);
     assert_eq!(outcome.context.current_step(), 2);
-    assert_eq!(requests(&events), 2);
+    assert_eq!(responses(&events), 2);
 
     assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, Recorded::Tool(..)))
-            .collect::<Vec<_>>(),
-        vec![&Recorded::Tool(
-            "calculator".to_owned(),
-            r#"{"expression":"6*7"}"#.to_owned(),
-            "42".to_owned(),
-        )]
+        events,
+        vec![
+            Recorded::Response(1, false),
+            Recorded::Call(
+                1,
+                "calculator".to_owned(),
+                r#"{"expression":"6*7"}"#.to_owned(),
+            ),
+            Recorded::Result(
+                1,
+                "calculator".to_owned(),
+                r#"{"expression":"6*7"}"#.to_owned(),
+                ToolStatus::Success,
+                "42".to_owned(),
+            ),
+            Recorded::Response(2, true),
+            Recorded::Finished(RunStatus::Ok),
+        ]
     );
-    assert_eq!(events.last(), Some(&Recorded::Finished("ok".to_owned())));
 
     let log = outcome.context.events();
     assert_eq!(log.len(), 4);
@@ -272,14 +281,40 @@ fn the_step_cap_stops_an_endless_tool_loop() {
 
     mock.assert();
     assert_eq!(outcome.output, None);
+    assert_eq!(outcome.partial_output, None);
     assert_eq!(outcome.error, None);
-    assert!(outcome.stopped_at_cap);
-    assert_eq!(requests(&events), 2);
+    assert_eq!(outcome.status, RunStatus::MaxSteps);
+    assert_eq!(responses(&events), 2);
     assert_eq!(outcome.context.current_step(), 2);
-    // The run's last event is the failed outcome, matching the pre-Agent CLI.
+    // The cap is its own terminal status, never a generic failure.
     assert_eq!(
         events.last(),
-        Some(&Recorded::Finished("failed".to_owned()))
+        Some(&Recorded::Finished(RunStatus::MaxSteps))
+    );
+}
+
+/// A cap that stops a working turn keeps that turn's text as partial output,
+/// even though it is not a final answer.
+#[test]
+fn the_step_cap_keeps_the_partial_text_of_a_working_turn() {
+    let mut server = Server::new();
+    let mock = step_mock(
+        &mut server,
+        json!([{"role": "user", "content": PROMPT}]),
+        CHAT_TEXT_AND_CALL,
+    );
+    let client = client(&server);
+    let agent = agent(kennel::tools::registry(), 1);
+
+    let (outcome, events) = drive(&agent, &client, PROMPT);
+
+    mock.assert();
+    assert_eq!(outcome.output, None);
+    assert_eq!(outcome.partial_output.as_deref(), Some("Let me compute."));
+    assert_eq!(outcome.status, RunStatus::MaxSteps);
+    assert_eq!(
+        events.last(),
+        Some(&Recorded::Finished(RunStatus::MaxSteps))
     );
 }
 
@@ -392,15 +427,18 @@ fn invalid_arguments_never_run_the_tool_and_the_run_continues() {
         }]
     );
 
-    // The event is display text: the CLI printed `-> error: <observation>`.
+    // The result event carries the display text: the CLI prints
+    // `-> error: <observation>` without `--trace`.
     assert_eq!(
         events
             .iter()
-            .find(|event| matches!(event, Recorded::Tool(..)))
-            .expect("one tool event"),
-        &Recorded::Tool(
+            .find(|event| matches!(event, Recorded::Result(..)))
+            .expect("one tool result event"),
+        &Recorded::Result(
+            1,
             "probe".to_owned(),
             RAW.to_owned(),
+            ToolStatus::Error,
             format!("error: {observation}"),
         )
     );
@@ -428,21 +466,19 @@ fn a_provider_error_returns_an_error_and_no_output() {
         "error: {error}"
     );
     assert_eq!(outcome.output, None);
-    assert!(!outcome.stopped_at_cap);
+    assert_eq!(outcome.partial_output, None);
+    assert_eq!(outcome.status, RunStatus::Failed);
     // Only the user's input reached the log.
     assert_eq!(outcome.context.events().len(), 1);
     // A failed call has no response to report, so the trace gains no
-    // `provider.response` line the pre-Agent loop did not print.
+    // `provider.response` line.
     assert!(
         !events
             .iter()
             .any(|event| matches!(event, Recorded::Response(..))),
         "a failed call emitted a response event: {events:?}"
     );
-    assert_eq!(
-        events.last(),
-        Some(&Recorded::Finished("failed".to_owned()))
-    );
+    assert_eq!(events.last(), Some(&Recorded::Finished(RunStatus::Failed)));
 }
 
 fn workspace() -> TempDir {
@@ -467,11 +503,11 @@ fn request_body(messages: Value) -> Value {
     })
 }
 
-/// The CLI half of the task: the loop moved, the output did not. A two-step run
-/// still prints the `[tool]` line on stderr and the answer plus `tokens:` on
-/// stdout, byte for byte.
+/// The CLI half of the task: a two-step run prints the `[tool]` line on stderr
+/// without `--trace`, and the labelled answer, summed usage and terminal status
+/// on stdout.
 #[test]
-fn the_cli_output_shape_is_unchanged_on_a_two_step_run() {
+fn the_cli_prints_the_answer_usage_and_terminal_status_on_a_two_step_run() {
     let dir = workspace();
     let mut server = Server::new();
 
@@ -522,7 +558,7 @@ fn the_cli_output_shape_is_unchanged_on_a_two_step_run() {
     assert!(output.status.success(), "exit: {}", output.status);
     assert_eq!(
         stdout(&output),
-        "7006652\ntokens: prompt=214 completion=31 total=245\n"
+        "answer: 7006652\ntokens: prompt=214 completion=31 total=245\nstatus=ok steps=2\n"
     );
     assert_eq!(
         stderr(&output),

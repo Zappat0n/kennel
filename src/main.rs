@@ -2,9 +2,9 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use kennel::agent::{Agent, AgentEvent};
+use kennel::agent::{Agent, AgentEvent, RunStatus};
 use kennel::config::{self, Overrides};
-use kennel::context::{ContentItem, Event, ExecutionContext, MessageRole};
+use kennel::context::{ContentItem, Event, ExecutionContext, MessageRole, ToolStatus};
 use kennel::llm::LlmClient;
 use kennel::mcp;
 use kennel::registry::ToolRegistry;
@@ -18,7 +18,7 @@ const CHECK_PROMPT: &str = "Reply with the single word: ok";
 
 /// A run may ask the provider at most this many times. A model that keeps
 /// calling tools without answering is stopped here rather than looping forever;
-/// the cap becomes `--max-steps` at v0.3 (T-v03-05).
+/// `--max-steps` overrides it for one run.
 const MAX_STEPS: u32 = 8;
 
 enum Command {
@@ -33,6 +33,7 @@ enum Command {
         prompt: String,
         overrides: Overrides,
         trace: bool,
+        max_steps: u32,
         mcp: Option<McpSpec>,
     },
     ToolSchema(String),
@@ -71,8 +72,9 @@ fn main() -> ExitCode {
             prompt,
             overrides,
             trace,
+            max_steps,
             mcp,
-        } => ask(&prompt, overrides, trace, mcp),
+        } => ask(&prompt, overrides, trace, max_steps, mcp),
         Command::ToolSchema(name) => tool_schema(&name),
         Command::ToolRun { name, args, mcp } => tool_run(&name, &args, mcp),
         Command::ToolsList => tools_list(),
@@ -142,11 +144,13 @@ fn parse_provider(args: &[String]) -> Command {
 /// as well as a quoted one. Flags may sit on either side of the words; the
 /// `--flag=value` form is deliberately absent, matching `config check`.
 /// `--trace` takes no value, so it may appear anywhere among the words.
-/// `--name` only makes sense with `--mcp`, so it alone is a usage error.
+/// `--max-steps` takes one positive count; `--name` only makes sense with
+/// `--mcp`, so it alone is a usage error.
 fn parse_ask(args: &[String]) -> Command {
     let mut overrides = Overrides::default();
     let mut words: Vec<&str> = Vec::new();
     let mut trace = false;
+    let mut max_steps = MAX_STEPS;
     let mut mcp_command: Option<String> = None;
     let mut mcp_name: Option<String> = None;
     let mut rest = args.iter();
@@ -160,6 +164,13 @@ fn parse_ask(args: &[String]) -> Command {
         let slot = match arg.as_str() {
             "--model" => &mut overrides.model,
             "--base-url" => &mut overrides.base_url,
+            "--max-steps" => {
+                match rest.next().and_then(|value| value.parse::<u32>().ok()) {
+                    Some(value) if value > 0 => max_steps = value,
+                    _ => return Command::Usage,
+                }
+                continue;
+            }
             "--mcp" => {
                 match rest.next() {
                     Some(value) => mcp_command = Some(value.clone()),
@@ -203,6 +214,7 @@ fn parse_ask(args: &[String]) -> Command {
         prompt,
         overrides,
         trace,
+        max_steps,
         mcp,
     }
 }
@@ -563,11 +575,17 @@ fn build_registry(server: Option<McpSpec>) -> Result<ToolRegistry, String> {
 /// `kennel ask` is a thin caller of [`Agent`]: it resolves the provider, builds
 /// the registry, runs the loop and renders the events the loop reports.
 ///
-/// The rendering here is the pre-Agent one on purpose — one `[tool]` line per
-/// call on stderr and the answer plus one `tokens:` line on stdout, with the
-/// numbered `[trace]` phases under `--trace`. T-v03-05 replaces the trace and the
-/// terminal status; this task moves the loop only.
-fn ask(prompt: &str, overrides: Overrides, traced: bool, mcp: Option<McpSpec>) -> ExitCode {
+/// The trace is step-grouped and lives on stderr; stdout carries the answer
+/// (or the cap's partial text), the summed usage and the terminal
+/// `status=… steps=…` line. Without `--trace` each call still prints its
+/// `[tool]` line, which the trace replaces with `tool.call`/`tool.result`.
+fn ask(
+    prompt: &str,
+    overrides: Overrides,
+    traced: bool,
+    max_steps: u32,
+    mcp: Option<McpSpec>,
+) -> ExitCode {
     let config = match config::resolve(overrides) {
         Ok(config) => config,
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(2)),
@@ -577,100 +595,113 @@ fn ask(prompt: &str, overrides: Overrides, traced: bool, mcp: Option<McpSpec>) -
 
     let client = match LlmClient::new(&config) {
         Ok(client) => client,
-        Err(error) => {
-            trace_not_started(&mut trace, prompt);
-            return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
-        }
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     };
 
     let registry = match build_registry(mcp) {
         Ok(registry) => registry,
-        Err(error) => {
-            trace_not_started(&mut trace, prompt);
-            return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
-        }
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     };
 
-    let agent = Agent::new("agent", Vec::new(), config.model, registry, MAX_STEPS);
+    let agent = Agent::new("agent", Vec::new(), config.model, registry, max_steps);
 
     let mut on_event = |event: AgentEvent<'_>| match event {
-        AgentEvent::RunStarted { input } => {
-            trace_line(&mut trace, "run.started", &format!("input={input:?}"));
+        // A tool-call turn is represented by the call and result lines that
+        // follow it; only the turn that ended the run is worth a line of its
+        // own. Provider-request lines arrive with the context strategies
+        // (T-v05-01).
+        AgentEvent::ProviderResponse {
+            step, final_answer, ..
+        } => {
+            if final_answer {
+                trace_line(
+                    &mut trace,
+                    &format!("step={step} event=provider.response final=true"),
+                );
+            }
         }
-        AgentEvent::ProviderRequest { model, messages } => {
+        AgentEvent::ToolCall { step, name, args } => {
             trace_line(
                 &mut trace,
-                "provider.request",
-                &format!("model={model} messages={messages}"),
+                &format!("step={step} event=tool.call tool={name} args={args}"),
             );
         }
-        AgentEvent::ProviderResponse { usage, finish } => {
-            trace_line(
-                &mut trace,
-                "provider.response",
-                &format!(
-                    "tokens={}/{} finish={}",
-                    usage.prompt_tokens,
-                    usage.completion_tokens,
-                    finish.unwrap_or("unknown"),
-                ),
-            );
-        }
-        // The call and its outcome are one line each on stderr, so stdout stays
-        // the answer and its usage. A broken stderr does not fail the run,
-        // matching the trace.
-        AgentEvent::ToolFinished {
+        // The call and its outcome are stderr-only; stdout stays the answer,
+        // its usage and the terminal status. A broken stderr does not fail the
+        // run, matching the trace.
+        AgentEvent::ToolResult {
+            step,
             name,
             args,
+            status,
             observation,
         } => {
-            let _ = writeln!(io::stderr(), "[tool] {name} {args} -> {observation}");
+            if traced {
+                let line = match status {
+                    ToolStatus::Success => {
+                        format!("step={step} event=tool.result ok=true output={observation:?}")
+                    }
+                    ToolStatus::Error => {
+                        let error = observation.strip_prefix("error: ").unwrap_or(observation);
+
+                        format!("step={step} event=tool.result ok=false error={error:?}")
+                    }
+                };
+
+                trace_line(&mut trace, &line);
+            } else {
+                let _ = writeln!(io::stderr(), "[tool] {name} {args} -> {observation}");
+            }
         }
-        AgentEvent::RunFinished { status } => {
-            trace_line(&mut trace, "run.finished", &format!("status={status}"));
-        }
+        AgentEvent::RunFinished { .. } => {}
     };
 
     let outcome = agent.run(&client, prompt, &mut on_event);
 
-    // A provider failure is one `error:` line and exit 1. The run already
-    // reported its failed outcome through the callback.
-    if let Some(error) = outcome.error {
-        return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
+    // A provider failure is one `error:` line; the terminal status below says
+    // how the run ended. A tool failure never reaches this branch (FR-204).
+    if let Some(error) = &outcome.error {
+        let _ = emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
     }
 
-    let Some(output) = outcome.output else {
-        return emit(
-            io::stderr(),
-            &format!("error: tool loop did not finish within {MAX_STEPS} steps"),
-            ExitCode::from(1),
-        );
-    };
+    let mut lines = Vec::new();
+
+    if let Some(answer) = outcome
+        .output
+        .as_deref()
+        .or(outcome.partial_output.as_deref())
+    {
+        lines.push(format!("answer: {}", answer.trim_end_matches('\n')));
+    }
 
     let total = outcome.usage.prompt_tokens + outcome.usage.completion_tokens;
-    let report = format!(
-        "{}\ntokens: prompt={} completion={} total={total}",
-        output.trim_end_matches('\n'),
-        outcome.usage.prompt_tokens,
-        outcome.usage.completion_tokens,
-    );
 
-    emit(io::stdout(), &report, ExitCode::SUCCESS)
-}
+    if total > 0 {
+        lines.push(format!(
+            "tokens: prompt={} completion={} total={total}",
+            outcome.usage.prompt_tokens, outcome.usage.completion_tokens,
+        ));
+    }
 
-/// The trace `Agent::run` would have written if it had started. A client or
-/// registry that fails before the first provider call still shows the run's
-/// input and its failed outcome, as the pre-Agent loop did.
-fn trace_not_started(trace: &mut Option<Trace<io::Stderr>>, prompt: &str) {
-    trace_line(trace, "run.started", &format!("input={prompt:?}"));
-    trace_line(trace, "run.finished", "status=failed");
+    lines.push(format!(
+        "status={} steps={}",
+        outcome.status,
+        outcome.context.current_step()
+    ));
+
+    let code = match outcome.status {
+        RunStatus::Ok => ExitCode::SUCCESS,
+        RunStatus::MaxSteps | RunStatus::Failed => ExitCode::from(1),
+    };
+
+    emit(io::stdout(), &lines.join("\n"), code)
 }
 
 /// A trace line never fails the run: a broken stderr has nowhere to report the
-/// failure anyway. `Trace` itself still keeps the sequence contiguous.
-fn trace_line(trace: &mut Option<Trace<io::Stderr>>, kind: &str, fields: &str) {
+/// failure anyway.
+fn trace_line(trace: &mut Option<Trace<io::Stderr>>, fields: &str) {
     if let Some(trace) = trace {
-        let _ = trace.line(kind, fields);
+        let _ = trace.line(fields);
     }
 }
 
