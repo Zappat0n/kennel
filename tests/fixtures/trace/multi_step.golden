@@ -1,0 +1,5 @@
+[trace] step=1 event=tool.call tool=calculator args={"expression":"6*7"}
+[trace] step=1 event=tool.result ok=true output="42"
+[trace] step=2 event=tool.call tool=calculator args={"expression":"42+7"}
+[trace] step=2 event=tool.result ok=true output="49"
+[trace] step=3 event=provider.response final=true

@@ -1,0 +1,17 @@
+[
+  {
+    "model": "replay",
+    "choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "calculator", "arguments": "{\"expression\":\"6*7\"}"}}]}, "finish_reason": "tool_calls"}],
+    "usage": {"prompt_tokens": 100, "completion_tokens": 20}
+  },
+  {
+    "model": "replay",
+    "choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "call_2", "type": "function", "function": {"name": "calculator", "arguments": "{\"expression\":\"42+7\"}"}}]}, "finish_reason": "tool_calls"}],
+    "usage": {"prompt_tokens": 120, "completion_tokens": 20}
+  },
+  {
+    "model": "replay",
+    "choices": [{"message": {"role": "assistant", "content": "49"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 140, "completion_tokens": 10}
+  }
+]

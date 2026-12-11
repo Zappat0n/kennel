@@ -17,7 +17,7 @@ use std::fmt;
 use serde_json::Value;
 
 use crate::context::{Author, ContentItem, ExecutionContext, MessageRole, ToolStatus};
-use crate::llm::{LlmClient, ProviderError, Usage};
+use crate::llm::{Chat, ProviderError, Usage};
 use crate::registry::ToolRegistry;
 use crate::request::{LlmRequest, ToolChoice};
 
@@ -157,7 +157,7 @@ impl Agent {
     /// that tool when one is (T-v03-06).
     pub fn run(
         &self,
-        client: &LlmClient,
+        client: &dyn Chat,
         prompt: &str,
         on_event: &mut dyn FnMut(AgentEvent<'_>),
     ) -> AgentOutcome {
@@ -268,7 +268,7 @@ impl Agent {
     /// than answer in free text.
     pub fn step(
         &self,
-        client: &LlmClient,
+        client: &dyn Chat,
         context: &mut ExecutionContext,
         usage: &mut Usage,
         on_event: &mut dyn FnMut(AgentEvent<'_>),
@@ -289,7 +289,7 @@ impl Agent {
 
         let wire = request.wire();
 
-        let response = client.chat(&wire);
+        let response = client.complete(&wire);
 
         // A failed call produced no response to report, so there is no
         // `provider.response` event; the run reports `failed` at its own

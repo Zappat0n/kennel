@@ -5,9 +5,10 @@ use std::time::Instant;
 use kennel::agent::{Agent, AgentEvent, RunStatus};
 use kennel::config::{self, Overrides};
 use kennel::context::{ContentItem, Event, ExecutionContext, MessageRole, ToolStatus};
-use kennel::llm::LlmClient;
+use kennel::llm::{Chat, LlmClient};
 use kennel::mcp;
 use kennel::registry::ToolRegistry;
+use kennel::replay::ReplayClient;
 use kennel::request::LlmRequest;
 use kennel::tools;
 use kennel::tools::final_answer::{FinalAnswer, NAME as FINAL_ANSWER};
@@ -38,6 +39,8 @@ enum Command {
         mcp: Option<McpSpec>,
         /// The JSON Schema file that makes the answer structured.
         output: Option<String>,
+        /// The recorded provider responses to replay instead of calling one.
+        replay: Option<String>,
     },
     ToolSchema(String),
     ToolRun {
@@ -60,6 +63,63 @@ struct McpSpec {
     name: Option<String>,
 }
 
+/// The provider one run talks to, live or recorded.
+///
+/// `ask` holds this rather than a concrete client, so it has no live-vs-replay
+/// branch of its own: the loop sees one [`Chat`] either way.
+enum RunProvider {
+    Live { client: LlmClient, model: String },
+    Replay { client: ReplayClient, model: String },
+}
+
+impl RunProvider {
+    /// Resolves the provider before anything is sent.
+    ///
+    /// A replay fixture skips the config entirely — no key, no base URL, no
+    /// model — and its model is the fixed `"replay"`, since the recorded
+    /// responses ignore the request model. `--model` and `--base-url` are
+    /// therefore accepted but ignored with `--replay`.
+    ///
+    /// The exit codes are the CLI's existing ones: a config or fixture failure
+    /// is a usage error (2), while a live client that cannot be built is a
+    /// failed call (1).
+    fn build(replay: Option<&str>, overrides: Overrides) -> Result<Self, (ExitCode, String)> {
+        if let Some(path) = replay {
+            let client =
+                ReplayClient::from_path(path).map_err(|error| (ExitCode::from(2), error))?;
+
+            return Ok(RunProvider::Replay {
+                client,
+                model: "replay".to_owned(),
+            });
+        }
+
+        let config =
+            config::resolve(overrides).map_err(|error| (ExitCode::from(2), error.to_string()))?;
+        let client =
+            LlmClient::new(&config).map_err(|error| (ExitCode::from(1), error.to_string()))?;
+
+        Ok(RunProvider::Live {
+            client,
+            model: config.model,
+        })
+    }
+
+    fn chat(&self) -> &dyn Chat {
+        match self {
+            RunProvider::Live { client, .. } => client,
+            RunProvider::Replay { client, .. } => client,
+        }
+    }
+
+    fn model(&self) -> &str {
+        match self {
+            RunProvider::Live { model, .. } => model,
+            RunProvider::Replay { model, .. } => model,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     match parse(std::env::args().skip(1)) {
         Command::Version => emit(
@@ -78,7 +138,16 @@ fn main() -> ExitCode {
             max_steps,
             mcp,
             output,
-        } => ask(&prompt, overrides, trace, max_steps, mcp, output.as_deref()),
+            replay,
+        } => ask(
+            &prompt,
+            overrides,
+            trace,
+            max_steps,
+            mcp,
+            output.as_deref(),
+            replay.as_deref(),
+        ),
         Command::ToolSchema(name) => tool_schema(&name),
         Command::ToolRun { name, args, mcp } => tool_run(&name, &args, mcp),
         Command::ToolsList => tools_list(),
@@ -151,6 +220,11 @@ fn parse_provider(args: &[String]) -> Command {
 /// `--max-steps` takes one positive count; `--output` takes the path of a JSON
 /// Schema file, whose value is required; `--name` only makes sense with
 /// `--mcp`, so it alone is a usage error.
+///
+/// `--replay <file>` also takes a required value: the path of a recorded
+/// provider-response fixture. It replaces the live provider for the run, so
+/// `--model` and `--base-url` are accepted but ignored, and no config or key is
+/// needed.
 fn parse_ask(args: &[String]) -> Command {
     let mut overrides = Overrides::default();
     let mut words: Vec<&str> = Vec::new();
@@ -159,6 +233,7 @@ fn parse_ask(args: &[String]) -> Command {
     let mut mcp_command: Option<String> = None;
     let mut mcp_name: Option<String> = None;
     let mut output: Option<String> = None;
+    let mut replay: Option<String> = None;
     let mut rest = args.iter();
 
     while let Some(arg) = rest.next() {
@@ -187,6 +262,13 @@ fn parse_ask(args: &[String]) -> Command {
             "--output" => {
                 match rest.next() {
                     Some(value) => output = Some(value.clone()),
+                    None => return Command::Usage,
+                }
+                continue;
+            }
+            "--replay" => {
+                match rest.next() {
+                    Some(value) => replay = Some(value.clone()),
                     None => return Command::Usage,
                 }
                 continue;
@@ -230,6 +312,7 @@ fn parse_ask(args: &[String]) -> Command {
         max_steps,
         mcp,
         output,
+        replay,
     }
 }
 
@@ -611,6 +694,11 @@ fn build_registry(server: Option<McpSpec>) -> Result<ToolRegistry, String> {
 /// forces that tool and the run ends on its successful call (T-v03-06). The
 /// schema is read and compiled before the provider is contacted, so a bad file
 /// is a usage error rather than a failed request.
+///
+/// `--replay <file>` replaces the live provider with [`ReplayClient`]: the
+/// fixture is read and validated first, then the same loop runs the same tools
+/// with no config, key or network. A bad fixture is one `error:` line and exit
+/// 2, before any tool is built (T-v03-07).
 fn ask(
     prompt: &str,
     overrides: Overrides,
@@ -618,7 +706,13 @@ fn ask(
     max_steps: u32,
     mcp: Option<McpSpec>,
     output: Option<&str>,
+    replay: Option<&str>,
 ) -> ExitCode {
+    let provider = match RunProvider::build(replay, overrides) {
+        Ok(provider) => provider,
+        Err((code, error)) => return emit(io::stderr(), &format!("error: {error}"), code),
+    };
+
     let output_tool = match output {
         Some(path) => match load_output_schema(path) {
             Ok(tool) => Some(tool),
@@ -628,17 +722,7 @@ fn ask(
     };
     let structured = output_tool.is_some();
 
-    let config = match config::resolve(overrides) {
-        Ok(config) => config,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(2)),
-    };
-
     let mut trace = traced.then(|| Trace::new(io::stderr()));
-
-    let client = match LlmClient::new(&config) {
-        Ok(client) => client,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
-    };
 
     let mut registry = match build_registry(mcp) {
         Ok(registry) => registry,
@@ -654,7 +738,7 @@ fn ask(
         return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
     }
 
-    let mut agent = Agent::new("agent", Vec::new(), config.model, registry, max_steps);
+    let mut agent = Agent::new("agent", Vec::new(), provider.model(), registry, max_steps);
 
     if structured {
         agent = agent.with_output_tool(FINAL_ANSWER);
@@ -711,7 +795,7 @@ fn ask(
         AgentEvent::RunFinished { .. } => {}
     };
 
-    let outcome = agent.run(&client, prompt, &mut on_event);
+    let outcome = agent.run(provider.chat(), prompt, &mut on_event);
 
     // A provider failure is one `error:` line; the terminal status below says
     // how the run ended. A tool failure never reaches this branch (FR-204).
