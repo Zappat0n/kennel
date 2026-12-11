@@ -231,7 +231,7 @@ The next step is action. This version lets the model ask for a tool, runs the to
 ### T-v02-04 — MCP client and namespaced tools
 
 - **Reqs:** FR-403
-- **Do:** an MCP client over stdio; tools listed at connect time and exposed as `mcp:<server>:<tool>`; the server's `inputSchema` passed through unmodified; per-call timeout; child process reaped; `kennel mcp list --command "<cmd>"` and `kennel ask --mcp "<cmd>"`. Stdio only; the HTTP transport is T-v08-09.
+- **Do:** an MCP client over stdio; tools listed at connect time and exposed as `mcp:<server>:<tool>`; the server's `inputSchema` passed through unmodified; per-call timeout; the server's process group killed and reaped; `kennel mcp list --command "<cmd>"` and `kennel ask --mcp "<cmd>"`. Stdio only; the HTTP transport is T-v08-09.
 - **Proof:**
   ```
   $ kennel mcp list --command "python3 tests/fixtures/mcp/stub.py"
@@ -242,7 +242,7 @@ The next step is action. This version lets the model ask for a tool, runs the to
   tokens: prompt=958 completion=86 total=1044
   ```
   The listing is deterministic against the committed stub. The `ask` answer and token counts come from the configured provider and vary per call; the model chooses the tool. Any MCP server works — the stub keeps this proof reproducible.
-- **Mock:** an in-repo stdio stub server exposes two tools; asserts listing, namespacing, a successful call, and that a dead command is a typed `server exited` error, not a crash; a test asserts the child is reaped.
+- **Mock:** an in-repo stdio stub server exposes two tools; asserts listing, namespacing, a successful call, and that a dead command is a typed `server exited` error, not a crash; a test asserts the child is reaped, and it runs the command behind an environment-assignment prefix so the shell forks — the grandchild must die too, which only a process-group kill does on dash (Linux `/bin/sh`).
 - **Done:** list and call as above; namespacing holds; a dead server is a tool error, not a crash; no zombie process.
 
 ### T-v02-05 — Network and time tools
