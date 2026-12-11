@@ -89,6 +89,22 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
+/// One provider that answers a chat request.
+///
+/// The loop dispatches through this trait so a live client and a recorded replay
+/// are interchangeable: [`crate::agent::Agent`] never knows which one it holds.
+/// `complete` is named apart from [`LlmClient::chat`] so the live method keeps
+/// its signature and a caller can pick either name.
+pub trait Chat {
+    fn complete(&self, request: &ChatRequest) -> LlmResponse;
+}
+
+impl Chat for LlmClient {
+    fn complete(&self, request: &ChatRequest) -> LlmResponse {
+        self.chat(request)
+    }
+}
+
 pub struct LlmClient {
     client: Client,
     base_url: String,
@@ -273,8 +289,24 @@ struct WireUsage {
     completion_tokens: u32,
 }
 
+/// Parses a success body into the response the loop consumes. One home for the
+/// wire conversion: a live call, a recorded fixture and the replay client all
+/// end up here.
 fn parse_success(body: &str) -> LlmResponse {
-    let parsed: ChatCompletion = match serde_json::from_str(body) {
+    match serde_json::from_str(body) {
+        Ok(value) => parse_completion(value),
+        Err(error) => LlmResponse::failed(ProviderError::Malformed {
+            message: error.to_string(),
+        }),
+    }
+}
+
+/// The one parser for a parsed response body, shared by a live provider body and
+/// a recorded fixture entry. A non-object, a missing `choices` list, an invalid
+/// `arguments` document or an empty choice list is a malformed response rather
+/// than a panic, so a replay can be validated at load time.
+pub(crate) fn parse_completion(value: Value) -> LlmResponse {
+    let parsed: ChatCompletion = match serde_json::from_value(value) {
         Ok(parsed) => parsed,
         Err(error) => {
             return LlmResponse::failed(ProviderError::Malformed {

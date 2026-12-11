@@ -871,3 +871,90 @@ fn output_without_a_value_is_a_usage_error() {
         stderr(&output)
     );
 }
+
+/// The absolute path of the recorded replay fixture, so the child process finds
+/// it whatever its working directory.
+fn multi_step_fixture_path() -> String {
+    concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/multi_step.json"
+    )
+    .to_owned()
+}
+
+/// T-v03-07's golden run. The fixture holds three raw provider responses, so the
+/// loop asks for a calculator call, then a second one, then a text answer. The
+/// real calculator computes both results; the fixture only supplies what the
+/// model said. No key and no server are involved, and two runs are byte-equal.
+#[test]
+fn replay_multi_step_matches_the_golden_trace_and_is_deterministic() {
+    let dir = workspace();
+    let fixture = multi_step_fixture_path();
+    let prompt = "What is 6 times 7, then add the number of days in a week?";
+
+    let first = run(kennel(&dir)
+        .arg(prompt)
+        .args(["--replay", fixture.as_str()])
+        .arg("--trace"));
+
+    assert!(first.status.success(), "exit: {}", first.status);
+    assert_eq!(
+        stderr(&first),
+        include_str!("fixtures/trace/multi_step.golden")
+    );
+    assert_eq!(
+        stdout(&first),
+        concat!(
+            "answer: 49\n",
+            "tokens: prompt=360 completion=50 total=410\n",
+            "status=ok steps=3\n",
+        )
+    );
+
+    let second = run(kennel(&dir)
+        .arg(prompt)
+        .args(["--replay", fixture.as_str()])
+        .arg("--trace"));
+
+    assert!(second.status.success(), "exit: {}", second.status);
+    assert_eq!(
+        stdout(&second),
+        stdout(&first),
+        "a repeated replay changed stdout"
+    );
+    assert_eq!(
+        stderr(&second),
+        stderr(&first),
+        "a repeated replay changed stderr"
+    );
+}
+
+/// A fixture that cannot be read is a usage error raised before the run: one
+/// `error:` line, no answer, no request. The child gets no provider settings at
+/// all, which proves replay needs no key.
+#[test]
+fn replay_with_a_missing_fixture_exits_2_and_makes_no_request() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let mock = server.mock("POST", "/chat/completions").expect(0).create();
+
+    let output = run(kennel(&dir)
+        .arg(PROMPT)
+        .args(["--replay", "no-such-fixture.json"])
+        .arg("--trace"));
+
+    mock.assert();
+    assert_eq!(output.status.code(), Some(2), "exit: {}", output.status);
+    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+
+    let stderr = stderr(&output);
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
+    assert_eq!(
+        stderr
+            .lines()
+            .next()
+            .map(|line| line.starts_with("error: cannot read")),
+        Some(true),
+        "stderr: {stderr:?}"
+    );
+}
