@@ -10,6 +10,7 @@ use kennel::mcp;
 use kennel::registry::ToolRegistry;
 use kennel::request::LlmRequest;
 use kennel::tools;
+use kennel::tools::final_answer::{FinalAnswer, NAME as FINAL_ANSWER};
 use kennel::trace::Trace;
 use serde_json::Value;
 
@@ -35,6 +36,8 @@ enum Command {
         trace: bool,
         max_steps: u32,
         mcp: Option<McpSpec>,
+        /// The JSON Schema file that makes the answer structured.
+        output: Option<String>,
     },
     ToolSchema(String),
     ToolRun {
@@ -74,7 +77,8 @@ fn main() -> ExitCode {
             trace,
             max_steps,
             mcp,
-        } => ask(&prompt, overrides, trace, max_steps, mcp),
+            output,
+        } => ask(&prompt, overrides, trace, max_steps, mcp, output.as_deref()),
         Command::ToolSchema(name) => tool_schema(&name),
         Command::ToolRun { name, args, mcp } => tool_run(&name, &args, mcp),
         Command::ToolsList => tools_list(),
@@ -144,7 +148,8 @@ fn parse_provider(args: &[String]) -> Command {
 /// as well as a quoted one. Flags may sit on either side of the words; the
 /// `--flag=value` form is deliberately absent, matching `config check`.
 /// `--trace` takes no value, so it may appear anywhere among the words.
-/// `--max-steps` takes one positive count; `--name` only makes sense with
+/// `--max-steps` takes one positive count; `--output` takes the path of a JSON
+/// Schema file, whose value is required; `--name` only makes sense with
 /// `--mcp`, so it alone is a usage error.
 fn parse_ask(args: &[String]) -> Command {
     let mut overrides = Overrides::default();
@@ -153,6 +158,7 @@ fn parse_ask(args: &[String]) -> Command {
     let mut max_steps = MAX_STEPS;
     let mut mcp_command: Option<String> = None;
     let mut mcp_name: Option<String> = None;
+    let mut output: Option<String> = None;
     let mut rest = args.iter();
 
     while let Some(arg) = rest.next() {
@@ -174,6 +180,13 @@ fn parse_ask(args: &[String]) -> Command {
             "--mcp" => {
                 match rest.next() {
                     Some(value) => mcp_command = Some(value.clone()),
+                    None => return Command::Usage,
+                }
+                continue;
+            }
+            "--output" => {
+                match rest.next() {
+                    Some(value) => output = Some(value.clone()),
                     None => return Command::Usage,
                 }
                 continue;
@@ -216,6 +229,7 @@ fn parse_ask(args: &[String]) -> Command {
         trace,
         max_steps,
         mcp,
+        output,
     }
 }
 
@@ -550,6 +564,18 @@ fn echo_request_body(model: &str) -> ExitCode {
     }
 }
 
+/// Reads the `--output` schema and compiles it once, before any provider call.
+/// The file must exist, hold one JSON document and compile as a JSON Schema;
+/// each failure is one `error: …` line the CLI exits 2 with.
+fn load_output_schema(path: &str) -> Result<FinalAnswer, String> {
+    let source =
+        std::fs::read_to_string(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+    let schema: Value =
+        serde_json::from_str(&source).map_err(|error| format!("invalid schema {path}: {error}"))?;
+
+    FinalAnswer::new(schema).map_err(|error| format!("invalid schema {path}: {error}"))
+}
+
 /// The run's tools: the built-in calculator, plus every tool an `--mcp` server
 /// exposes. A server that cannot be reached fails the run before the first
 /// provider call, with one error line and no partial registry.
@@ -579,13 +605,29 @@ fn build_registry(server: Option<McpSpec>) -> Result<ToolRegistry, String> {
 /// (or the cap's partial text), the summed usage and the terminal
 /// `status=… steps=…` line. Without `--trace` each call still prints its
 /// `[tool]` line, which the trace replaces with `tool.call`/`tool.result`.
+///
+/// `--output <schema.json>` turns the answer into structured output: the schema
+/// becomes a `final_answer` tool registered alongside the built-ins, the agent
+/// forces that tool and the run ends on its successful call (T-v03-06). The
+/// schema is read and compiled before the provider is contacted, so a bad file
+/// is a usage error rather than a failed request.
 fn ask(
     prompt: &str,
     overrides: Overrides,
     traced: bool,
     max_steps: u32,
     mcp: Option<McpSpec>,
+    output: Option<&str>,
 ) -> ExitCode {
+    let output_tool = match output {
+        Some(path) => match load_output_schema(path) {
+            Ok(tool) => Some(tool),
+            Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(2)),
+        },
+        None => None,
+    };
+    let structured = output_tool.is_some();
+
     let config = match config::resolve(overrides) {
         Ok(config) => config,
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(2)),
@@ -598,12 +640,25 @@ fn ask(
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     };
 
-    let registry = match build_registry(mcp) {
+    let mut registry = match build_registry(mcp) {
         Ok(registry) => registry,
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     };
 
-    let agent = Agent::new("agent", Vec::new(), config.model, registry, max_steps);
+    // The name is a constant and MCP tools are namespaced, so this cannot
+    // collide with a built-in; a failure here would be a programming error the
+    // registry reports rather than hides.
+    if let Some(tool) = output_tool
+        && let Err(error) = registry.register(Box::new(tool))
+    {
+        return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
+    }
+
+    let mut agent = Agent::new("agent", Vec::new(), config.model, registry, max_steps);
+
+    if structured {
+        agent = agent.with_output_tool(FINAL_ANSWER);
+    }
 
     let mut on_event = |event: AgentEvent<'_>| match event {
         // A tool-call turn is represented by the call and result lines that

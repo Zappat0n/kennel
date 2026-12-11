@@ -2,10 +2,12 @@
 //!
 //! [`registry`] is the only construction path: the CLI and, from T-v02-03, the
 //! agent loop resolve every name through [`ToolRegistry::get`]. Three built-in
-//! tools: the calculator, `http_fetch` and `current_time`.
+//! tools — the calculator, `http_fetch` and `current_time` — plus the dynamic
+//! `final_answer` tool a `--output` run adds for its schema.
 
 pub mod calculator;
 pub mod current_time;
+pub mod final_answer;
 pub mod http_fetch;
 
 use crate::registry::ToolRegistry;

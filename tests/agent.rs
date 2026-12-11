@@ -15,6 +15,7 @@ use kennel::context::{Author, ContentItem, ExecutionContext, MessageRole, ToolSt
 use kennel::llm::LlmClient;
 use kennel::registry::ToolRegistry;
 use kennel::tool::{Tool, ToolError};
+use kennel::tools::final_answer::FinalAnswer;
 use mockito::{Matcher, Server};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -22,14 +23,26 @@ use tempfile::TempDir;
 const PROMPT: &str = "What is 6 * 7?";
 const TOOL_ARGUMENTS: &str = r#"{"expression":"1234*5678"}"#;
 const ERROR_401: &str = include_str!("fixtures/openai/error_401.json");
+/// The structured-output schema, the same fixture `kennel ask --output` reads.
+const SENTIMENT_SCHEMA: &str = include_str!("fixtures/sentiment.schema.json");
+const INVALID_FINAL_ARGS: &str = r#"{"sentiment":"positive","confidence":2}"#;
+const VALID_FINAL_ARGS: &str = r#"{"sentiment":"positive","confidence":0.92}"#;
 
 const CHAT_TEXT: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#;
+/// A text-only turn under a schema: it carries text and no call, so it cannot
+/// end the run, but the cap keeps its text as partial output.
+const CHAT_FREE_TEXT: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"Let me analyze the sentiment."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#;
 /// A turn with text *and* a call, so one agent event carries both items.
 const CHAT_TEXT_AND_CALL: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"Let me compute.","tool_calls":[{"id":"call_1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"6*7\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":200,"completion_tokens":10}}"#;
 const CHAT_ANSWER: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"42"},"finish_reason":"stop"}],"usage":{"prompt_tokens":14,"completion_tokens":21}}"#;
 
 const CHAT_TOOL_CALL: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"1234*5678\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":200,"completion_tokens":10}}"#;
 const CHAT_TOOL_ANSWER: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"7006652"},"finish_reason":"stop"}],"usage":{"prompt_tokens":14,"completion_tokens":21}}"#;
+
+/// A `final_answer` call whose payload the schema rejects (`confidence` is 2).
+const CHAT_INVALID_FINAL_ANSWER: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"final_answer","arguments":"{\"sentiment\":\"positive\",\"confidence\":2}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":4}}"#;
+/// The retry, whose payload the schema accepts.
+const CHAT_VALID_FINAL_ANSWER: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_2","type":"function","function":{"name":"final_answer","arguments":"{\"sentiment\":\"positive\",\"confidence\":0.92}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":30,"completion_tokens":5}}"#;
 
 fn config(base_url: String) -> Config {
     Config {
@@ -46,6 +59,24 @@ fn client(server: &Server) -> LlmClient {
 
 fn agent(registry: ToolRegistry, max_steps: u32) -> Agent {
     Agent::new("agent", Vec::new(), "test-model", registry, max_steps)
+}
+
+fn sentiment_schema() -> Value {
+    serde_json::from_str(SENTIMENT_SCHEMA).expect("the fixture is a JSON Schema object")
+}
+
+/// The built-ins plus the dynamic `final_answer` tool, exactly as the CLI builds
+/// them for `--output`.
+fn structured_registry() -> ToolRegistry {
+    let mut registry = kennel::tools::registry();
+
+    registry
+        .register(Box::new(
+            FinalAnswer::new(sentiment_schema()).expect("the fixture schema compiles"),
+        ))
+        .expect("final_answer registers once");
+
+    registry
 }
 
 /// One step's request message list, as the test expects it. `tools` is ignored
@@ -315,6 +346,164 @@ fn the_step_cap_keeps_the_partial_text_of_a_working_turn() {
     assert_eq!(
         events.last(),
         Some(&Recorded::Finished(RunStatus::MaxSteps))
+    );
+}
+
+/// T-v03-06's validation-retry mock. With a schema set, the model's free text is
+/// not an answer; a `final_answer` call the schema rejects is an error
+/// observation; only the accepted payload ends the run, and the answer is that
+/// payload's compact JSON.
+#[test]
+fn structured_output_retries_an_invalid_payload_and_ends_on_the_valid_one() {
+    // The observation the model receives for the rejected payload, taken from
+    // the tool itself so the request mock cannot drift from the tool's text.
+    let invalid_observation = match FinalAnswer::new(sentiment_schema())
+        .expect("the fixture schema compiles")
+        .run(
+            &ExecutionContext::new("test"),
+            &json!({"sentiment": "positive", "confidence": 2}),
+        ) {
+        Err(ToolError::Evaluation { message }) => format!("error: {message}"),
+        other => panic!("expected the schema to reject the payload, got {other:?}"),
+    };
+    assert!(
+        invalid_observation.contains("greater than the maximum of 1"),
+        "observation: {invalid_observation}"
+    );
+
+    let registry = structured_registry();
+    // The first request is asserted in full: the definition is the schema's
+    // parameters, and the structured run forces `tool_choice=required`.
+    let first_body = json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": PROMPT}],
+        "tools": registry.definitions(),
+        "tool_choice": "required",
+    });
+
+    let mut server = Server::new();
+    let first = server
+        .mock("POST", "/chat/completions")
+        .match_header("authorization", "Bearer test")
+        .match_body(Matcher::Json(first_body))
+        .expect(1)
+        .with_status(200)
+        .with_body(CHAT_FREE_TEXT)
+        .create();
+    let second = step_mock(
+        &mut server,
+        json!([
+            {"role": "user", "content": PROMPT},
+            {"role": "assistant", "content": "Let me analyze the sentiment."},
+        ]),
+        CHAT_INVALID_FINAL_ANSWER,
+    );
+    let third = step_mock(
+        &mut server,
+        json!([
+            {"role": "user", "content": PROMPT},
+            {
+                "role": "assistant",
+                "content": "Let me analyze the sentiment.",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "final_answer", "arguments": INVALID_FINAL_ARGS},
+                }],
+            },
+            {"role": "tool", "content": invalid_observation, "tool_call_id": "call_1"},
+        ]),
+        CHAT_VALID_FINAL_ANSWER,
+    );
+
+    let client = client(&server);
+    let agent = agent(registry, 8).with_output_tool("final_answer");
+
+    let (outcome, events) = drive(&agent, &client, PROMPT);
+
+    first.assert();
+    second.assert();
+    third.assert();
+    assert_eq!(responses(&events), 3);
+    assert_eq!(outcome.output.as_deref(), Some(VALID_FINAL_ARGS));
+    assert_eq!(outcome.partial_output, None);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.status, RunStatus::Ok);
+    assert_eq!(outcome.context.current_step(), 3);
+
+    // The text-only turn did not end the run, so the trace never gains a
+    // `final=true` line for it.
+    assert_eq!(
+        events.first(),
+        Some(&Recorded::Response(1, false)),
+        "a text-only turn under a schema reported final=true"
+    );
+
+    // Rejected first: the model sees the validation error and retries.
+    assert!(
+        events.contains(&Recorded::Result(
+            2,
+            "final_answer".to_owned(),
+            INVALID_FINAL_ARGS.to_owned(),
+            ToolStatus::Error,
+            invalid_observation,
+        )),
+        "events: {events:?}"
+    );
+    // Accepted second: its result is the run's answer, and it ends the loop.
+    assert!(
+        events.contains(&Recorded::Result(
+            3,
+            "final_answer".to_owned(),
+            VALID_FINAL_ARGS.to_owned(),
+            ToolStatus::Success,
+            VALID_FINAL_ARGS.to_owned(),
+        )),
+        "events: {events:?}"
+    );
+    assert_eq!(events.last(), Some(&Recorded::Finished(RunStatus::Ok)));
+
+    let log = outcome.context.events();
+    assert_eq!(
+        log.last().expect("the accepted result event").content,
+        vec![ContentItem::ToolResult {
+            tool_call_id: "call_2".to_owned(),
+            name: "final_answer".to_owned(),
+            status: ToolStatus::Success,
+            content: vec![VALID_FINAL_ARGS.to_owned()],
+        }]
+    );
+}
+
+/// T-v03-06's free-text mock: a text-only turn under a schema is not the final
+/// answer, so the cap stops the run with that text as partial output only.
+#[test]
+fn free_text_never_finishes_a_run_with_a_schema_set() {
+    let mut server = Server::new();
+    let mock = step_mock(
+        &mut server,
+        json!([{"role": "user", "content": PROMPT}]),
+        CHAT_FREE_TEXT,
+    );
+    let client = client(&server);
+    let agent = agent(structured_registry(), 1).with_output_tool("final_answer");
+
+    let (outcome, events) = drive(&agent, &client, PROMPT);
+
+    mock.assert();
+    assert_eq!(outcome.output, None);
+    assert_eq!(
+        outcome.partial_output.as_deref(),
+        Some("Let me analyze the sentiment.")
+    );
+    assert_eq!(outcome.status, RunStatus::MaxSteps);
+    assert_eq!(outcome.context.current_step(), 1);
+    assert_eq!(
+        events,
+        vec![
+            Recorded::Response(1, false),
+            Recorded::Finished(RunStatus::MaxSteps),
+        ]
     );
 }
 

@@ -26,14 +26,14 @@ Implement MCP directly in `src/mcp.rs`, with no `rmcp` dependency:
 
 Positive:
 
-- No async runtime and no new dependency for a blocking CLI; the binary stays one process with a small dependency set.
+- No async runtime for a blocking CLI; the one dependency added for the client is `libc`, for the process-group kill and reap. The binary stays one process with a small dependency set.
 - The protocol is visible, testable, and matches the project's from-scratch approach.
 - Stdio is a small, well-understood surface, already validated against a real server.
 
 Negative:
 
 - We own protocol bugs and version tracking. A server that changes its framing or version handling is our problem, not an upstream fix.
-- The teardown guarantee stops at the server's process group. `/bin/sh` forks for a command with an environment-assignment prefix (dash does; bash `exec`s), so the client puts the shell in its own group and kills and reaps the group, which covers that fork. A server that detaches itself with `setsid` (or double-forks into a new session) leaves the group and survives; catching that needs a supervisor, not a client.
+- The teardown guarantee stops at the server's process group. `/bin/sh` forks for a command with an environment-assignment prefix (dash does; bash `exec`s), so the client puts the shell in its own group and kills and reaps the group, which covers that fork: on Linux the client is a subreaper (`PR_SET_CHILD_SUBREAPER`), so the orphaned command is reparented to it and waited on rather than left as a zombie that `kill -0` still reports as running. A server that detaches itself with `setsid` (or double-forks into a new session) leaves the group and survives; catching that needs a supervisor, not a client.
 - HTTP is not hand-written: T-v08-09 replaces the client with `rmcp`, so the hand-written transport has a defined retirement point.
 - `rmcp` also provides an MCP **server**; if Kennel ever needs to expose one, that would be built separately or the decision revisited.
 
