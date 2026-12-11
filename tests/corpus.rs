@@ -1,0 +1,585 @@
+//! End-to-end checks of `kennel corpus`: ingest, list, remove, and the state
+//! file they share.
+//!
+//! Every child runs from the repository root, so a fixture path in an argument
+//! is the same path the proof uses, and receives its own `KENNEL_STATE_DIR`
+//! under a temp directory, so no test can see another's corpus. The assertions
+//! about rows open that file with `rusqlite` directly: the schema is the
+//! product's contract, not something to take on trust from the code that wrote
+//! it.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use rusqlite::Connection;
+use tempfile::TempDir;
+
+/// The proof's corpus, relative to the repository root.
+const FIXTURE_CORPUS: &str = "tests/fixtures/corpus";
+const FIXTURE_PDF: &str = "tests/fixtures/pdf";
+const PROOF_LINE: &str = "demo: 3 documents, 41 chunks (size=800 overlap=100)\n";
+
+fn workspace() -> TempDir {
+    tempfile::tempdir().expect("failed to create a temp directory")
+}
+
+/// The binary, run from the repository root with an isolated state directory.
+/// The subdirectory is deliberately one level down, so every command proves the
+/// state directory is created on demand.
+fn kennel(state: &TempDir) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kennel"));
+    command
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("KENNEL_STATE_DIR", state.path().join("state"))
+        .env_remove("KENNEL_API_KEY")
+        .env_remove("KENNEL_BASE_URL")
+        .env_remove("KENNEL_MODEL");
+    command
+}
+
+fn run(command: &mut Command) -> Output {
+    command.output().expect("failed to run the kennel binary")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).expect("stdout is not UTF-8")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).expect("stderr is not UTF-8")
+}
+
+fn add(state: &TempDir, path: &str, name: &str) -> Output {
+    run(kennel(state).args(["corpus", "add", path, "--name", name]))
+}
+
+fn list(state: &TempDir) -> Output {
+    run(kennel(state).args(["corpus", "list"]))
+}
+
+fn remove(state: &TempDir, name: &str) -> Output {
+    run(kennel(state).args(["corpus", "remove", name]))
+}
+
+fn state_file(state: &TempDir) -> PathBuf {
+    state.path().join("state").join("state.sqlite3")
+}
+
+fn connect(state: &TempDir) -> Connection {
+    Connection::open(state_file(state)).expect("the state file opens")
+}
+
+fn count(connection: &Connection, table: &str) -> i64 {
+    connection
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .expect("the count query runs")
+}
+
+fn chunk_ids(connection: &Connection) -> Vec<i64> {
+    let mut statement = connection
+        .prepare("SELECT id FROM chunks ORDER BY id")
+        .expect("the chunk query prepares");
+    let rows = statement
+        .query_map([], |row| row.get(0))
+        .expect("the chunk query runs");
+
+    rows.collect::<Result<Vec<i64>, _>>()
+        .expect("the chunk ids read")
+}
+
+fn document_paths(connection: &Connection) -> Vec<String> {
+    let mut statement = connection
+        .prepare("SELECT path FROM documents ORDER BY path")
+        .expect("the document query prepares");
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("the document query runs");
+
+    rows.collect::<Result<Vec<String>, _>>()
+        .expect("the document paths read")
+}
+
+fn chunk_text(connection: &Connection, path: &str, ordinal: i64) -> String {
+    connection
+        .query_row(
+            "SELECT c.text FROM chunks c
+               JOIN documents d ON c.document_id = d.id
+              WHERE d.path = ?1 AND c.ordinal = ?2",
+            rusqlite::params![path, ordinal],
+            |row| row.get(0),
+        )
+        .expect("the chunk exists")
+}
+
+#[test]
+fn add_prints_the_proof_line_and_list_prints_the_aligned_line() {
+    let state = workspace();
+
+    let added = add(&state, FIXTURE_CORPUS, "demo");
+
+    assert!(added.status.success(), "exit: {}", added.status);
+    assert_eq!(stdout(&added), PROOF_LINE);
+    assert_eq!(stderr(&added), "");
+
+    let listed = list(&state);
+
+    assert!(listed.status.success(), "exit: {}", listed.status);
+    assert_eq!(
+        stdout(&listed),
+        "demo  tests/fixtures/corpus  3 documents  41 chunks\n"
+    );
+    assert_eq!(stderr(&listed), "");
+}
+
+#[test]
+fn list_of_an_untouched_state_prints_nothing_and_creates_no_file() {
+    let state = workspace();
+
+    let listed = list(&state);
+
+    assert!(listed.status.success(), "exit: {}", listed.status);
+    assert!(stdout(&listed).is_empty(), "stdout: {:?}", stdout(&listed));
+    assert_eq!(stderr(&listed), "");
+    assert!(
+        !state_file(&state).exists(),
+        "list created a state file it did not need"
+    );
+}
+
+/// The two sentences later proofs cite must be in the chunks they cite
+/// (`moon.md#1` and `moon.md#2`), not merely somewhere in the file.
+#[test]
+fn the_fixture_corpus_lands_the_cited_sentences_in_their_chunks() {
+    let state = workspace();
+    let added = add(&state, FIXTURE_CORPUS, "demo");
+    assert!(added.status.success(), "exit: {}", added.status);
+
+    let connection = connect(&state);
+
+    assert_eq!(
+        document_paths(&connection),
+        vec![
+            "moon.md".to_owned(),
+            "planets.csv".to_owned(),
+            "stars.json".to_owned()
+        ]
+    );
+
+    let first = chunk_text(&connection, "moon.md", 1);
+    let second = chunk_text(&connection, "moon.md", 2);
+
+    assert!(
+        first.contains("The Moon orbits Earth at an average distance of"),
+        "chunk 1: {first:?}"
+    );
+    assert!(
+        second.contains("The Moon's perigee (closest approach) is 356,500 km"),
+        "chunk 2: {second:?}"
+    );
+    assert_eq!(count(&connection, "documents"), 3);
+    assert_eq!(count(&connection, "chunks"), 41);
+}
+
+#[test]
+fn re_adding_replaces_the_chunks_with_new_ids_and_the_same_counts() {
+    let state = workspace();
+
+    let first = add(&state, FIXTURE_CORPUS, "demo");
+    assert!(first.status.success(), "exit: {}", first.status);
+
+    let before = chunk_ids(&connect(&state));
+    assert_eq!(before.len(), 41);
+
+    let second = add(&state, FIXTURE_CORPUS, "demo");
+    assert!(second.status.success(), "exit: {}", second.status);
+    assert_eq!(stdout(&second), PROOF_LINE);
+
+    let connection = connect(&state);
+    let after = chunk_ids(&connection);
+
+    assert_eq!(after.len(), 41, "re-ingest grew the chunk table");
+    assert_eq!(count(&connection, "documents"), 3);
+    assert!(
+        before.iter().all(|id| !after.contains(id)),
+        "re-ingest reused chunk ids: {before:?} then {after:?}"
+    );
+
+    // Each document's ordinals are still the contiguous 1..n the citations
+    // assume.
+    for (path, chunks) in [("moon.md", 2), ("planets.csv", 20), ("stars.json", 19)] {
+        let last = chunk_text(&connection, path, chunks);
+        assert!(!last.is_empty(), "{path} lost its last chunk");
+    }
+}
+
+#[test]
+fn remove_cascades_and_leaves_an_empty_list() {
+    let state = workspace();
+    assert!(add(&state, FIXTURE_CORPUS, "demo").status.success());
+
+    let removed = remove(&state, "demo");
+
+    assert!(removed.status.success(), "exit: {}", removed.status);
+    assert_eq!(stdout(&removed), "removed demo (3 documents, 41 chunks)\n");
+
+    let connection = connect(&state);
+    assert_eq!(count(&connection, "knowledge_bases"), 0);
+    assert_eq!(count(&connection, "documents"), 0);
+    assert_eq!(count(&connection, "chunks"), 0);
+
+    let listed = list(&state);
+    assert_eq!(stdout(&listed), "");
+    assert!(listed.status.success(), "exit: {}", listed.status);
+
+    let again = remove(&state, "demo");
+    assert_eq!(again.status.code(), Some(1), "exit: {}", again.status);
+    assert!(stdout(&again).is_empty());
+
+    let stderr = stderr(&again);
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
+    assert!(stderr.contains("demo"), "stderr: {stderr:?}");
+    assert!(stderr.contains("does not exist"), "stderr: {stderr:?}");
+}
+
+#[test]
+fn every_supported_text_format_is_one_document() {
+    let state = workspace();
+    let source = workspace();
+
+    for (name, file) in [
+        ("txt", "note.txt"),
+        ("md", "note.md"),
+        ("markdown", "note.markdown"),
+        ("csv", "table.csv"),
+        ("json", "data.json"),
+    ] {
+        std::fs::write(source.path().join(file), "one small document")
+            .expect("the fixture file is written");
+
+        let path = source.path().join(file).to_string_lossy().into_owned();
+        let added = add(&state, &path, name);
+
+        assert!(added.status.success(), "{file} exit: {}", added.status);
+        assert_eq!(
+            stdout(&added),
+            format!("{name}: 1 documents, 1 chunks (size=800 overlap=100)\n"),
+            "{file}"
+        );
+    }
+
+    let connection = connect(&state);
+    assert_eq!(count(&connection, "documents"), 5);
+
+    let mut statement = connection
+        .prepare("SELECT path FROM documents ORDER BY path")
+        .expect("the document query prepares");
+    let paths = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("the document query runs")
+        .collect::<Result<Vec<String>, _>>()
+        .expect("the paths read");
+
+    assert_eq!(
+        paths,
+        vec![
+            "data.json".to_owned(),
+            "note.markdown".to_owned(),
+            "note.md".to_owned(),
+            "note.txt".to_owned(),
+            "table.csv".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn an_empty_text_file_is_one_document_with_no_chunks() {
+    let state = workspace();
+    let source = workspace();
+    let path = source.path().join("empty.txt");
+    std::fs::write(&path, "").expect("the empty fixture is written");
+    let path = path.to_string_lossy().into_owned();
+
+    let added = add(&state, &path, "empty");
+
+    assert!(added.status.success(), "exit: {}", added.status);
+    assert_eq!(
+        stdout(&added),
+        "empty: 1 documents, 0 chunks (size=800 overlap=100)\n"
+    );
+
+    let connection = connect(&state);
+    assert_eq!(document_paths(&connection), vec!["empty.txt".to_owned()]);
+    assert_eq!(count(&connection, "chunks"), 0);
+}
+
+#[test]
+fn a_directory_walk_is_recursive_reads_file_links_and_skips_directories() {
+    let state = workspace();
+    let source = workspace();
+    let root = source.path().join("corpus");
+
+    std::fs::create_dir_all(root.join("nested")).expect("the nested directory is created");
+    std::fs::write(root.join("notes.md"), "notes").expect("the markdown file is written");
+    std::fs::write(root.join("nested").join("plan.txt"), "plan")
+        .expect("the nested text file is written");
+    std::fs::write(root.join("image.png"), "not text").expect("the image is written");
+
+    // A link back to the root: a walk that followed it would not terminate.
+    std::os::unix::fs::symlink(&root, root.join("loop")).expect("the symlink is created");
+    // A link to a file is read like the file itself.
+    std::os::unix::fs::symlink(root.join("notes.md"), root.join("link.txt"))
+        .expect("the file symlink is created");
+
+    let path = root.to_string_lossy().into_owned();
+    let added = add(&state, &path, "walk");
+
+    assert!(added.status.success(), "exit: {}", added.status);
+    assert_eq!(
+        stdout(&added),
+        "walk: 3 documents, 3 chunks (size=800 overlap=100)\n"
+    );
+
+    let connection = connect(&state);
+    assert_eq!(
+        document_paths(&connection),
+        vec![
+            "link.txt".to_owned(),
+            "nested/plan.txt".to_owned(),
+            "notes.md".to_owned()
+        ]
+    );
+}
+
+#[test]
+fn an_unsupported_single_file_is_a_named_error() {
+    let state = workspace();
+    let source = workspace();
+    let path = source.path().join("notes.bin");
+    std::fs::write(&path, "binary").expect("the unsupported fixture is written");
+    let path = path.to_string_lossy().into_owned();
+
+    let added = add(&state, &path, "demo");
+
+    assert_eq!(added.status.code(), Some(1), "exit: {}", added.status);
+    assert!(stdout(&added).is_empty(), "stdout: {:?}", stdout(&added));
+
+    let stderr = stderr(&added);
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
+    assert!(
+        stderr.starts_with("error: unsupported file type:"),
+        "stderr: {stderr:?}"
+    );
+    assert!(stderr.contains("notes.bin"), "stderr: {stderr:?}");
+
+    // A failed add leaves the corpus empty; the state file itself may exist,
+    // because the command opens it before it reads the path.
+    assert_eq!(stdout(&list(&state)), "");
+}
+
+#[test]
+fn a_missing_path_is_a_named_error() {
+    let state = workspace();
+
+    let added = add(&state, "no-such-corpus", "demo");
+
+    assert_eq!(added.status.code(), Some(1), "exit: {}", added.status);
+    assert!(stdout(&added).is_empty(), "stdout: {:?}", stdout(&added));
+
+    let stderr = stderr(&added);
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
+    assert!(
+        stderr.starts_with("error: cannot read"),
+        "stderr: {stderr:?}"
+    );
+    assert!(stderr.contains("no-such-corpus"), "stderr: {stderr:?}");
+}
+
+#[test]
+fn usage_errors_exit_2_with_the_usage_line_and_touch_nothing() {
+    let state = workspace();
+
+    let cases: [&[&str]; 7] = [
+        &["corpus", "add", FIXTURE_CORPUS],
+        &["corpus", "add", "--name", "demo"],
+        &[
+            "corpus",
+            "add",
+            FIXTURE_CORPUS,
+            "--name",
+            "demo",
+            "--size",
+            "0",
+        ],
+        &[
+            "corpus",
+            "add",
+            FIXTURE_CORPUS,
+            "--name",
+            "demo",
+            "--overlap",
+            "800",
+        ],
+        &[
+            "corpus",
+            "add",
+            FIXTURE_CORPUS,
+            "--name",
+            "demo",
+            "--overlap",
+            "900",
+        ],
+        &["corpus", "add", FIXTURE_CORPUS, "--name"],
+        &["corpus", "bogus"],
+    ];
+
+    for args in cases {
+        let output = run(kennel(&state).args(args));
+
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?} exit: {}",
+            output.status
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{args:?} stdout: {:?}",
+            stdout(&output)
+        );
+
+        let stderr = stderr(&output);
+        assert_eq!(stderr.lines().count(), 1, "{args:?} stderr: {stderr:?}");
+        assert!(
+            stderr.starts_with("Usage: kennel"),
+            "{args:?} stderr: {stderr:?}"
+        );
+    }
+
+    assert!(!state_file(&state).exists(), "a usage error wrote state");
+}
+
+#[test]
+fn a_pdf_with_a_text_layer_keeps_its_sentence() {
+    let state = workspace();
+    let path = Path::new(FIXTURE_PDF).join("text.pdf");
+    let path = path.to_string_lossy().into_owned();
+
+    let added = add(&state, &path, "pdf");
+
+    assert!(added.status.success(), "exit: {}", added.status);
+    assert_eq!(
+        stdout(&added),
+        "pdf: 1 documents, 1 chunks (size=800 overlap=100)\n"
+    );
+
+    let connection = connect(&state);
+    assert_eq!(document_paths(&connection), vec!["text.pdf".to_owned()]);
+    assert!(
+        chunk_text(&connection, "text.pdf", 1).contains("The Moon's perigee is 356,500 km."),
+        "the sentence was not extracted"
+    );
+}
+
+#[test]
+fn a_scanned_pdf_is_a_named_error_and_stores_nothing() {
+    let state = workspace();
+    let path = Path::new(FIXTURE_PDF).join("scanned.pdf");
+    let path = path.to_string_lossy().into_owned();
+
+    let added = add(&state, &path, "scan");
+
+    assert_eq!(added.status.code(), Some(1), "exit: {}", added.status);
+    assert!(stdout(&added).is_empty(), "stdout: {:?}", stdout(&added));
+
+    let stderr = stderr(&added);
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
+    assert!(
+        stderr.starts_with("error: no text layer in"),
+        "stderr: {stderr:?}"
+    );
+    assert!(stderr.contains("scanned.pdf"), "stderr: {stderr:?}");
+
+    let listed = list(&state);
+    assert_eq!(stdout(&listed), "", "a failed add created a knowledge base");
+}
+
+#[test]
+fn two_state_directories_do_not_see_each_other() {
+    let first = workspace();
+    let second = workspace();
+
+    assert!(add(&first, FIXTURE_CORPUS, "demo").status.success());
+
+    assert_eq!(stdout(&list(&second)), "");
+
+    let source = workspace();
+    let path = source.path().join("only.txt");
+    std::fs::write(&path, "only here").expect("the fixture is written");
+    let path = path.to_string_lossy().into_owned();
+    assert!(add(&second, &path, "other").status.success());
+
+    assert_eq!(
+        stdout(&list(&first)),
+        "demo  tests/fixtures/corpus  3 documents  41 chunks\n"
+    );
+
+    // Two knowledge bases in one file, padded so every column lines up.
+    assert!(
+        add(&first, "tests/fixtures/corpus/moon.md", "moons")
+            .status
+            .success()
+    );
+    assert_eq!(
+        stdout(&list(&first)),
+        concat!(
+            "demo   tests/fixtures/corpus          3 documents  41 chunks\n",
+            "moons  tests/fixtures/corpus/moon.md  1 documents  2 chunks\n",
+        )
+    );
+}
+
+#[test]
+fn a_file_that_is_not_utf8_is_a_named_error() {
+    let state = workspace();
+    let source = workspace();
+    let path = source.path().join("bad.txt");
+    std::fs::write(&path, [0xff, 0xfe, 0x00]).expect("the fixture is written");
+    let path = path.to_string_lossy().into_owned();
+
+    let added = add(&state, &path, "bad");
+
+    assert_eq!(added.status.code(), Some(1), "exit: {}", added.status);
+    assert!(stdout(&added).is_empty(), "stdout: {:?}", stdout(&added));
+
+    let stderr = stderr(&added);
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
+    assert!(stderr.contains("not valid UTF-8"), "stderr: {stderr:?}");
+    assert!(stderr.contains("bad.txt"), "stderr: {stderr:?}");
+}
+
+/// The state directory is the one thing a user has to be able to find and fix,
+/// so a failure to create it names it and exits 1 rather than panicking.
+#[test]
+fn an_unusable_state_directory_is_a_named_error() {
+    let state = workspace();
+    let blocked = state.path().join("blocked");
+    std::fs::write(&blocked, "not a directory").expect("the blocker file is written");
+
+    let output = run(Command::new(env!("CARGO_BIN_EXE_kennel"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("KENNEL_STATE_DIR", &blocked)
+        .args(["corpus", "add", FIXTURE_CORPUS, "--name", "demo"]));
+
+    assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
+    assert!(stdout(&output).is_empty(), "stdout: {:?}", stdout(&output));
+
+    let stderr = stderr(&output);
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
+    assert!(
+        stderr.starts_with("error: cannot create "),
+        "stderr: {stderr:?}"
+    );
+    assert!(stderr.contains("blocked"), "stderr: {stderr:?}");
+}

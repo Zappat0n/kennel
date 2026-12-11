@@ -384,7 +384,7 @@ Every version below is **usable on its own** and tagged. The order is a dependen
 | v0.1 | binary `kennel`, config/secrets, one OpenAI-compatible chat call, `kennel ask "<prompt>"` printing the answer and token usage | `kennel ask "What is 2 + 2?"` prints `4` and a `tokens: prompt=… completion=…` line |
 | v0.2 | tool definition + JSON schema, built-in tools, tool-call round trip, stdio MCP client | `kennel ask "What is 1234 * 5678? Use the calculator."` prints the `calculator` call, `7006652`, then the answer |
 | v0.3 | `ExecutionContext`, event log, ReAct loop, CLI trace, max-steps and error-as-observation | `kennel ask "<multi-step question>" --trace` prints at least three ordered steps and one final answer |
-| v0.4 | RAG: ingest, chunk, embed, cosine + FTS fallback, citations | `kennel ask "<question from the corpus>" --corpus fixtures/corpus` prints an answer citing `file#chunk` |
+| v0.4 | RAG: ingest, chunk, embed, cosine + FTS fallback, citations | `kennel ask "<question from the corpus>" --corpus tests/fixtures/corpus` prints an answer citing `file#chunk` |
 | v0.5 | sessions, context strategies, long-term memory | `kennel ask --session demo "What is my name?"` prints the name after a fresh process |
 | v0.6 | plan and reflect tools | `kennel ask "<task>" --plan --reflect --trace` prints the plan and a recovered failure |
 | v0.7 | sandbox, workspace, skills | `kennel sandbox run fixtures/wordcount.wasm --input '{"text":"a b c"}'` prints the result and `fuel_used=…` |

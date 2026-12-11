@@ -1,0 +1,165 @@
+name,type,parent,mean_radius_km,orbital_period_days,semi_major_axis_au,discovered,notes
+Mercury,planet,Sun,2439.7,87.969,0.387,prehistoric,airless and heavily cratered
+Venus,planet,Sun,6051.8,224.701,0.723,prehistoric,runaway greenhouse atmosphere
+Earth,planet,Sun,6371.0,365.256,1.000,prehistoric,the only known habitable world
+Mars,planet,Sun,3389.5,686.980,1.524,prehistoric,thin atmosphere and polar ice
+Jupiter,planet,Sun,69911,4332.589,5.204,prehistoric,largest planet and four major moons
+Saturn,planet,Sun,58232,10759.22,9.583,prehistoric,ring system and dozens of moons
+Uranus,planet,Sun,25362,30688.5,19.191,1781,axial tilt near ninety degrees
+Neptune,planet,Sun,24622,60195.0,30.070,1846,found by mathematical prediction
+Moon,moon,Earth,1737.4,27.322,0.00257,prehistoric,tidally locked to Earth
+Phobos,moon,Mars,11.3,0.319,0.00006,1877,spiralling slowly inward
+Deimos,moon,Mars,6.2,1.263,0.00016,1877,small outer Martian moon
+Io,moon,Jupiter,1821.6,1.769,0.00282,1610,most volcanically active body known
+Europa,moon,Jupiter,1560.8,3.551,0.00449,1610,subsurface ocean under ice
+Ganymede,moon,Jupiter,2634.1,7.155,0.00716,1610,largest moon in the solar system
+Callisto,moon,Jupiter,2410.3,16.689,0.01259,1610,heavily cratered ancient surface
+Titan,moon,Saturn,2574.7,15.945,0.00817,1655,thick nitrogen atmosphere and lakes
+Rhea,moon,Saturn,763.8,4.518,0.00353,1672,icy Saturnian moon
+Iapetus,moon,Saturn,734.5,79.321,0.02380,1671,two-tone surface and equatorial ridge
+Enceladus,moon,Saturn,252.1,1.370,0.00159,1789,plumes from a subsurface ocean
+Mimas,moon,Saturn,198.2,0.942,0.00124,1789,dominated by the Herschel crater
+Titania,moon,Uranus,788.4,8.706,0.00291,1787,largest Uranian moon
+Oberon,moon,Uranus,761.4,13.463,0.00383,1787,outermost major Uranian moon
+Miranda,moon,Uranus,235.8,1.413,0.00086,1948,patchwork of broken terrain
+Ariel,moon,Uranus,578.9,2.520,0.00128,1851,brightest Uranian moon
+Triton,moon,Neptune,1353.4,5.877,0.00237,1846,retrograde and probably captured
+Charon,moon,Pluto,606.0,6.387,0.00013,1978,half the diameter of Pluto
+Proxima Centauri b,exoplanet,Proxima Centauri,6960,11.186,0.0485,2016,nearest confirmed exoplanet
+TRAPPIST-1 b,exoplanet,TRAPPIST-1,7180,1.510,0.0115,2016,inner planet of a compact system
+TRAPPIST-1 c,exoplanet,TRAPPIST-1,7250,2.422,0.0158,2016,likely rocky and airless
+TRAPPIST-1 d,exoplanet,TRAPPIST-1,5390,4.050,0.0223,2017,smallest of the seven
+TRAPPIST-1 e,exoplanet,TRAPPIST-1,6360,6.100,0.0293,2017,in the conservative habitable zone
+TRAPPIST-1 f,exoplanet,TRAPPIST-1,6700,9.207,0.0385,2017,outer habitable zone candidate
+TRAPPIST-1 g,exoplanet,TRAPPIST-1,7630,12.353,0.0469,2017,largest of the seven
+51 Pegasi b,exoplanet,51 Pegasi,90800,4.231,0.0527,1995,first exoplanet found around a Sun-like star
+HD 209458 b,exoplanet,HD 209458,96400,3.525,0.0470,1999,first transiting exoplanet
+Kepler-186 f,exoplanet,Kepler-186,7300,129.945,0.432,2014,first Earth-size planet in a habitable zone
+Kepler-452 b,exoplanet,Kepler-452,10200,384.843,1.046,2015,long-period super-Earth
+Kepler-22 b,exoplanet,Kepler-22,15300,289.862,0.849,2011,first Kepler habitable zone planet
+GJ 1214 b,exoplanet,GJ 1214,16600,1.580,0.0143,2009,water-rich or hazy atmosphere
+55 Cancri e,exoplanet,55 Cancri,12800,0.736,0.0154,2004,lava world with a short period
+WASP-12 b,exoplanet,WASP-12,118000,1.091,0.0234,2008,being tidally disrupted
+WASP-17 b,exoplanet,WASP-17,114000,3.735,0.0515,2009,retrograde orbit and very low density
+HAT-P-7 b,exoplanet,HAT-P-7,99200,2.204,0.0379,2008,hot Jupiter with offset dayside
+CoRoT-7 b,exoplanet,CoRoT-7,10100,0.854,0.0172,2009,first transiting rocky exoplanet
+LHS 1140 b,exoplanet,LHS 1140,9300,24.737,0.0936,2017,dense rocky super-Earth
+TOI-700 d,exoplanet,TOI-700,6640,37.426,0.163,2020,Earth-size in the habitable zone
+K2-18 b,exoplanet,K2-18,16600,32.940,0.1591,2015,water vapour detected in its atmosphere
+HD 189733 b,exoplanet,HD 189733,74500,2.219,0.0314,2005,hot Jupiter with silicate clouds
+HD 40307 g,exoplanet,HD 40307,13100,197.800,0.600,2012,super-Earth near the habitable zone
+Tau Ceti e,exoplanet,Tau Ceti,11100,162.870,0.538,2012,candidate temperate super-Earth
+Gliese 667 C c,exoplanet,Gliese 667 C,9700,28.140,0.125,2011,receives about the same light as Earth
+Gliese 581 g,exoplanet,Gliese 581,10700,36.562,0.146,2010,disputed habitable zone candidate
+Barnard's Star b,exoplanet,Barnard's Star,3300,232.800,0.404,2018,very cold super-Earth
+Proxima Centauri c,exoplanet,Proxima Centauri,8440,1928.000,1.489,2019,wide orbit and long period
+Proxima Centauri d,exoplanet,Proxima Centauri,3700,5.122,0.0288,2020,sub-Earth with a five-day orbit
+Pasiphae,moon,Jupiter,30.0,743.630,0.1630,1908,outer retrograde moon
+Sinope,moon,Jupiter,19.0,758.850,0.1660,1914,outer retrograde moon
+Lysithea,moon,Jupiter,18.0,259.200,0.0780,1938,small irregular moon
+Carme,moon,Jupiter,23.0,734.170,0.1620,1938,retrograde group namesake
+Ananke,moon,Jupiter,14.0,629.770,0.1410,1951,retrograde group namesake
+Phoebe,moon,Saturn,106.5,550.310,0.0246,1899,captured retrograde moon
+Hyperion,moon,Saturn,135.0,21.277,0.00977,1848,chaotically rotating moon
+Tethys,moon,Saturn,531.1,1.888,0.00197,1684,ice moon with a large crater
+Dione,moon,Saturn,561.4,2.737,0.00252,1684,ice cliffs on its trailing side
+Umbriel,moon,Uranus,584.7,4.144,0.00178,1851,darkest Uranian moon
+Proteus,moon,Neptune,210.0,1.122,0.00078,1989,irregularly shaped inner moon
+Nereid,moon,Neptune,170.0,360.130,0.0366,1949,highly eccentric orbit
+Hydra,moon,Pluto,25.5,38.202,0.00043,2005,outermost known Plutonian moon
+Nix,moon,Pluto,23.0,24.855,0.00032,2005,small and chaotically rotating
+Kerberos,moon,Pluto,9.5,32.168,0.00038,2011,discovered by Hubble
+Styx,moon,Pluto,8.0,20.161,0.00028,2012,smallest known Plutonian moon
+Dysnomia,moon,Eris,342.0,15.774,0.00025,2005,only known moon of Eris
+Vanth,moon,Orcus,221.0,9.540,0.00017,2005,large trans-Neptunian satellite
+Hi'iaka,moon,Haumea,160.0,49.120,0.00025,2005,outer moon of Haumea
+Namaka,moon,Haumea,85.0,18.280,0.00017,2005,inner moon of Haumea
+Kepler-90 b,exoplanet,Kepler-90,17000,7.008,0.074,2013,generated catalogue record
+Kepler-90 c,exoplanet,Kepler-90,17000,8.719,0.089,2013,generated catalogue record
+Kepler-90 d,exoplanet,Kepler-90,17000,59.737,0.320,2013,generated catalogue record
+Kepler-90 e,exoplanet,Kepler-90,17000,91.939,0.420,2013,generated catalogue record
+Kepler-90 f,exoplanet,Kepler-90,17000,124.914,0.480,2013,generated catalogue record
+Kepler-90 g,exoplanet,Kepler-90,17000,210.607,0.710,2013,generated catalogue record
+Kepler-90 h,exoplanet,Kepler-90,17000,331.601,1.010,2013,generated catalogue record
+Kepler-90 i,exoplanet,Kepler-90,17000,14.449,0.120,2017,generated catalogue record
+HD 10180 b,exoplanet,HD 10180,17000,1.178,0.022,2010,generated catalogue record
+HD 10180 c,exoplanet,HD 10180,17000,5.760,0.064,2010,generated catalogue record
+HD 10180 d,exoplanet,HD 10180,17000,16.358,0.129,2010,generated catalogue record
+HD 10180 e,exoplanet,HD 10180,17000,49.745,0.270,2010,generated catalogue record
+HD 10180 f,exoplanet,HD 10180,17000,122.744,0.493,2010,generated catalogue record
+HD 10180 g,exoplanet,HD 10180,17000,601.200,1.422,2010,generated catalogue record
+Kepler-11 b,exoplanet,Kepler-11,17000,10.304,0.091,2010,generated catalogue record
+Kepler-11 c,exoplanet,Kepler-11,17000,13.024,0.107,2010,generated catalogue record
+Kepler-11 d,exoplanet,Kepler-11,17000,22.684,0.155,2010,generated catalogue record
+Kepler-11 e,exoplanet,Kepler-11,17000,31.999,0.195,2010,generated catalogue record
+Kepler-11 f,exoplanet,Kepler-11,17000,46.688,0.250,2010,generated catalogue record
+Kepler-11 g,exoplanet,Kepler-11,17000,118.378,0.466,2010,generated catalogue record
+Kepler-80 b,exoplanet,Kepler-80,17000,0.987,0.013,2012,generated catalogue record
+Kepler-80 c,exoplanet,Kepler-80,17000,3.585,0.038,2012,generated catalogue record
+Kepler-80 d,exoplanet,Kepler-80,17000,3.585,0.038,2014,generated catalogue record
+Kepler-80 e,exoplanet,Kepler-80,17000,4.645,0.049,2012,generated catalogue record
+Kepler-80 f,exoplanet,Kepler-80,17000,7.053,0.061,2014,generated catalogue record
+Kepler-62 b,exoplanet,Kepler-62,17000,5.715,0.055,2013,generated catalogue record
+Kepler-62 c,exoplanet,Kepler-62,17000,12.442,0.093,2013,generated catalogue record
+Kepler-62 d,exoplanet,Kepler-62,17000,18.164,0.120,2013,generated catalogue record
+Kepler-62 e,exoplanet,Kepler-62,17000,122.387,0.427,2013,generated catalogue record
+Kepler-62 f,exoplanet,Kepler-62,17000,267.291,0.718,2013,generated catalogue record
+GJ 667 C b,exoplanet,GJ 667 C,17000,7.200,0.050,2009,generated catalogue record
+GJ 667 C c,exoplanet,GJ 667 C,17000,28.140,0.125,2011,generated catalogue record
+GJ 667 C d,exoplanet,GJ 667 C,17000,91.600,0.276,2012,generated catalogue record
+GJ 581 b,exoplanet,GJ 581,17000,5.369,0.041,2005,generated catalogue record
+GJ 581 c,exoplanet,GJ 581,17000,12.919,0.073,2007,generated catalogue record
+GJ 581 d,exoplanet,GJ 581,17000,66.870,0.218,2007,generated catalogue record
+GJ 581 e,exoplanet,GJ 581,17000,3.149,0.028,2009,generated catalogue record
+GJ 876 b,exoplanet,GJ 876,17000,61.117,0.208,1998,generated catalogue record
+GJ 876 c,exoplanet,GJ 876,17000,30.088,0.130,2001,generated catalogue record
+GJ 876 d,exoplanet,GJ 876,17000,1.938,0.021,2005,generated catalogue record
+GJ 876 e,exoplanet,GJ 876,17000,124.260,0.334,2010,generated catalogue record
+HD 219134 b,exoplanet,HD 219134,17000,3.093,0.038,2015,generated catalogue record
+HD 219134 c,exoplanet,HD 219134,17000,6.765,0.064,2015,generated catalogue record
+HD 219134 d,exoplanet,HD 219134,17000,46.859,0.235,2015,generated catalogue record
+HD 219134 e,exoplanet,HD 219134,17000,94.200,0.375,2015,generated catalogue record
+HD 219134 f,exoplanet,HD 219134,17000,1174.000,2.560,2015,generated catalogue record
+HD 219134 g,exoplanet,HD 219134,17000,1928.000,3.110,2015,generated catalogue record
+Kepler-296 b,exoplanet,Kepler-296,17000,6.200,0.0660,2010,generated catalogue record
+Kepler-296 c,exoplanet,Kepler-296,17000,10.500,0.0938,2011,generated catalogue record
+Kepler-296 d,exoplanet,Kepler-296,17000,14.800,0.1180,2012,generated catalogue record
+Kepler-296 e,exoplanet,Kepler-296,17000,19.100,0.1398,2013,generated catalogue record
+Kepler-296 f,exoplanet,Kepler-296,17000,23.400,0.1601,2014,generated catalogue record
+Kepler-36 b,exoplanet,Kepler-36,17000,27.700,0.1792,2015,generated catalogue record
+Kepler-36 c,exoplanet,Kepler-36,17000,32.000,0.1973,2016,generated catalogue record
+Kepler-36 d,exoplanet,Kepler-36,17000,36.300,0.2146,2017,generated catalogue record
+Kepler-36 e,exoplanet,Kepler-36,17000,40.600,0.2312,2018,generated catalogue record
+Kepler-36 f,exoplanet,Kepler-36,17000,44.900,0.2472,2019,generated catalogue record
+Kepler-37 b,exoplanet,Kepler-37,17000,49.200,0.2628,2020,generated catalogue record
+Kepler-37 c,exoplanet,Kepler-37,17000,53.500,0.2779,2009,generated catalogue record
+Kepler-37 d,exoplanet,Kepler-37,17000,57.800,0.2926,2010,generated catalogue record
+Kepler-37 e,exoplanet,Kepler-37,17000,62.100,0.3069,2011,generated catalogue record
+Kepler-37 f,exoplanet,Kepler-37,17000,66.400,0.3209,2012,generated catalogue record
+Kepler-48 b,exoplanet,Kepler-48,17000,70.700,0.3346,2013,generated catalogue record
+Kepler-48 c,exoplanet,Kepler-48,17000,75.000,0.3481,2014,generated catalogue record
+Kepler-48 d,exoplanet,Kepler-48,17000,79.300,0.3612,2015,generated catalogue record
+Kepler-48 e,exoplanet,Kepler-48,17000,83.600,0.3742,2016,generated catalogue record
+Kepler-48 f,exoplanet,Kepler-48,17000,87.900,0.3869,2017,generated catalogue record
+Kepler-68 b,exoplanet,Kepler-68,17000,92.200,0.3994,2018,generated catalogue record
+Kepler-68 c,exoplanet,Kepler-68,17000,96.500,0.4117,2019,generated catalogue record
+Kepler-68 d,exoplanet,Kepler-68,17000,1.900,0.0300,2020,generated catalogue record
+Kepler-68 e,exoplanet,Kepler-68,17000,6.200,0.0660,2009,generated catalogue record
+Kepler-68 f,exoplanet,Kepler-68,17000,10.500,0.0938,2010,generated catalogue record
+Kepler-69 b,exoplanet,Kepler-69,17000,14.800,0.1180,2011,generated catalogue record
+Kepler-69 c,exoplanet,Kepler-69,17000,19.100,0.1398,2012,generated catalogue record
+Kepler-69 d,exoplanet,Kepler-69,17000,23.400,0.1601,2013,generated catalogue record
+Kepler-69 e,exoplanet,Kepler-69,17000,27.700,0.1792,2014,generated catalogue record
+Kepler-69 f,exoplanet,Kepler-69,17000,32.000,0.1973,2015,generated catalogue record
+Kepler-138 b,exoplanet,Kepler-138,17000,36.300,0.2146,2016,generated catalogue record
+Kepler-138 c,exoplanet,Kepler-138,17000,40.600,0.2312,2017,generated catalogue record
+Kepler-138 d,exoplanet,Kepler-138,17000,44.900,0.2472,2018,generated catalogue record
+Kepler-138 e,exoplanet,Kepler-138,17000,49.200,0.2628,2019,generated catalogue record
+Kepler-138 f,exoplanet,Kepler-138,17000,53.500,0.2779,2020,generated catalogue record
+Kepler-154 b,exoplanet,Kepler-154,17000,57.800,0.2926,2009,generated catalogue record
+Kepler-154 c,exoplanet,Kepler-154,17000,62.100,0.3069,2010,generated catalogue record
+Kepler-154 d,exoplanet,Kepler-154,17000,66.400,0.3209,2011,generated catalogue record
+Kepler-154 e,exoplanet,Kepler-154,17000,70.700,0.3346,2012,generated catalogue record
+Kepler-154 f,exoplanet,Kepler-154,17000,75.000,0.3481,2013,generated catalogue record
+Kepler-174 b,exoplanet,Kepler-174,17000,79.300,0.3612,2014,generated catalogue record
+Kepler-174 c,exoplanet,Kepler-174,17000,83.600,0.3742,2015,generated catalogue record

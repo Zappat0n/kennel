@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -7,9 +8,11 @@ use kennel::config::{self, Overrides};
 use kennel::context::{ContentItem, Event, ExecutionContext, MessageRole, ToolStatus};
 use kennel::llm::{Chat, LlmClient};
 use kennel::mcp;
+use kennel::rag::{self, ChunkConfig};
 use kennel::registry::ToolRegistry;
 use kennel::replay::ReplayClient;
 use kennel::request::LlmRequest;
+use kennel::state;
 use kennel::tools;
 use kennel::tools::final_answer::{FinalAnswer, NAME as FINAL_ANSWER};
 use kennel::trace::Trace;
@@ -54,6 +57,13 @@ enum Command {
         name: Option<String>,
     },
     ContextShow(String),
+    CorpusAdd {
+        path: String,
+        name: String,
+        config: ChunkConfig,
+    },
+    CorpusList,
+    CorpusRemove(String),
 }
 
 /// The MCP server one run is given. `name` defaults to the command's derived
@@ -153,6 +163,9 @@ fn main() -> ExitCode {
         Command::ToolsList => tools_list(),
         Command::McpList { command, name } => mcp_list(&command, name.as_deref()),
         Command::ContextShow(path) => context_show(&path),
+        Command::CorpusAdd { path, name, config } => corpus_add(&path, &name, config),
+        Command::CorpusList => corpus_list(),
+        Command::CorpusRemove(name) => corpus_remove(&name),
     }
 }
 
@@ -169,6 +182,7 @@ fn parse(args: impl Iterator<Item = String>) -> Command {
         Some("tools") => parse_tools(&args[1..]),
         Some("mcp") => parse_mcp(&args[1..]),
         Some("context") => parse_context(&args[1..]),
+        Some("corpus") => parse_corpus(&args[1..]),
         _ => Command::Usage,
     }
 }
@@ -422,6 +436,67 @@ fn parse_context(args: &[String]) -> Command {
     }
 }
 
+/// `corpus add <dir|file> [flags]`, `corpus list` and `corpus remove <name>`.
+///
+/// The three subcommands are separate shapes: `list` takes nothing and `remove`
+/// takes exactly one name, so a stray flag is a usage error rather than
+/// something to ignore.
+fn parse_corpus(args: &[String]) -> Command {
+    match args {
+        [subcommand, rest @ ..] if subcommand == "add" => parse_corpus_add(rest),
+        [subcommand] if subcommand == "list" => Command::CorpusList,
+        [subcommand, name] if subcommand == "remove" => Command::CorpusRemove(name.clone()),
+        _ => Command::Usage,
+    }
+}
+
+/// Flags may sit on either side of the path, matching `ask` and `tool run`;
+/// repeated flags overwrite. `--name` is required, and the chunk window is
+/// validated here so `--size 0` or an overlap that is not smaller than the size
+/// is a usage error before the state file is touched. An empty name is refused
+/// for the same reason: it would be a knowledge base nothing can cite.
+fn parse_corpus_add(args: &[String]) -> Command {
+    let mut path: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut size = rag::DEFAULT_SIZE;
+    let mut overlap = rag::DEFAULT_OVERLAP;
+    let mut rest = args.iter();
+
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--name" => match rest.next() {
+                Some(value) => name = Some(value.clone()),
+                None => return Command::Usage,
+            },
+            "--size" => match rest.next().and_then(|value| value.parse::<u32>().ok()) {
+                Some(value) if value > 0 => size = value as usize,
+                _ => return Command::Usage,
+            },
+            "--overlap" => match rest.next().and_then(|value| value.parse::<u32>().ok()) {
+                Some(value) => overlap = value as usize,
+                None => return Command::Usage,
+            },
+            other if other.starts_with('-') => return Command::Usage,
+            other if path.is_none() => path = Some(other.to_owned()),
+            _ => return Command::Usage,
+        }
+    }
+
+    let (Some(path), Some(name)) = (path, name) else {
+        return Command::Usage;
+    };
+
+    if name.trim().is_empty() {
+        return Command::Usage;
+    }
+
+    let Ok(config) = ChunkConfig::new(size, overlap) else {
+        return Command::Usage;
+    };
+
+    Command::CorpusAdd { path, name, config }
+}
+
 /// The run id a fresh context carries. One process is one run, so a v4 UUID is
 /// enough; the v0.8 store allocates its own ids (T-v08-04).
 fn new_run_id() -> String {
@@ -567,6 +642,113 @@ fn context_show(path: &str) -> ExitCode {
     lines.extend(context.events().iter().flat_map(Event::lines));
 
     emit(io::stdout(), &lines.join("\n"), ExitCode::SUCCESS)
+}
+
+/// `corpus add <dir|file> --name <kb>`: one line reporting what this run
+/// ingested. The counts are the run's, not the corpus's total, so re-adding an
+/// unchanged directory prints the same line and replaces the same chunks.
+fn corpus_add(path: &str, name: &str, config: ChunkConfig) -> ExitCode {
+    let connection = match state::open() {
+        Ok(connection) => connection,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    match rag::add(&connection, Path::new(path), name, config) {
+        Ok(ingest) => emit(
+            io::stdout(),
+            &format!(
+                "{name}: {} documents, {} chunks (size={} overlap={})",
+                ingest.documents, ingest.chunks, config.size, config.overlap
+            ),
+            ExitCode::SUCCESS,
+        ),
+        Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    }
+}
+
+/// `corpus list`: one aligned line per knowledge base, sorted by name. A state
+/// file that does not exist yet is an empty corpus, so this reads it only when
+/// it is there and never creates one to report that nothing exists.
+fn corpus_list() -> ExitCode {
+    let path = match state::path() {
+        Ok(path) => path,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    match std::fs::metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return ExitCode::SUCCESS,
+        Err(error) => {
+            return emit(
+                io::stderr(),
+                &format!("error: cannot read {}: {error}", path.display()),
+                ExitCode::from(1),
+            );
+        }
+    }
+
+    let connection = match state::open() {
+        Ok(connection) => connection,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    let listings = match rag::list(&connection) {
+        Ok(listings) => listings,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    if listings.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+
+    let name_width = listings
+        .iter()
+        .map(|listing| listing.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let root_width = listings
+        .iter()
+        .map(|listing| listing.root.chars().count())
+        .max()
+        .unwrap_or(0);
+    let documents_width = listings
+        .iter()
+        .map(|listing| format!("{} documents", listing.documents).chars().count())
+        .max()
+        .unwrap_or(0);
+
+    let lines: Vec<String> = listings
+        .iter()
+        .map(|listing| {
+            let documents = format!("{} documents", listing.documents);
+
+            format!(
+                "{:<name_width$}  {:<root_width$}  {documents:<documents_width$}  {} chunks",
+                listing.name, listing.root, listing.chunks
+            )
+        })
+        .collect();
+
+    emit(io::stdout(), &lines.join("\n"), ExitCode::SUCCESS)
+}
+
+/// `corpus remove <name>`: deletes the knowledge base, its documents and their
+/// chunks in one cascade and reports what went with it. A name that is not
+/// there is an error, not a silent success.
+fn corpus_remove(name: &str) -> ExitCode {
+    let connection = match state::open() {
+        Ok(connection) => connection,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    match rag::remove(&connection, name) {
+        Ok((documents, chunks)) => emit(
+            io::stdout(),
+            &format!("removed {name} ({documents} documents, {chunks} chunks)"),
+            ExitCode::SUCCESS,
+        ),
+        Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    }
 }
 
 fn config_check(overrides: Overrides) -> ExitCode {

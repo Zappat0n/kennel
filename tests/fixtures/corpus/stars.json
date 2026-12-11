@@ -1,0 +1,610 @@
+[
+  {
+    "name": "Sirius",
+    "constellation": "Canis Major",
+    "distance_ly": 8.6,
+    "spectral_type": "A1V",
+    "apparent_magnitude": -1.46,
+    "mass_solar": 2.06
+  },
+  {
+    "name": "Canopus",
+    "constellation": "Carina",
+    "distance_ly": 310,
+    "spectral_type": "A9II",
+    "apparent_magnitude": -0.74,
+    "mass_solar": 3.10
+  },
+  {
+    "name": "Arcturus",
+    "constellation": "Boötes",
+    "distance_ly": 36.7,
+    "spectral_type": "K1.5III",
+    "apparent_magnitude": -0.05,
+    "mass_solar": 1.08
+  },
+  {
+    "name": "Vega",
+    "constellation": "Lyra",
+    "distance_ly": 25.0,
+    "spectral_type": "A0V",
+    "apparent_magnitude": 0.03,
+    "mass_solar": 2.14
+  },
+  {
+    "name": "Capella",
+    "constellation": "Auriga",
+    "distance_ly": 42.9,
+    "spectral_type": "G8III",
+    "apparent_magnitude": 0.08,
+    "mass_solar": 2.57
+  },
+  {
+    "name": "Rigel",
+    "constellation": "Orion",
+    "distance_ly": 860,
+    "spectral_type": "B8Ia",
+    "apparent_magnitude": 0.13,
+    "mass_solar": 21.00
+  },
+  {
+    "name": "Procyon",
+    "constellation": "Canis Minor",
+    "distance_ly": 11.5,
+    "spectral_type": "F5IV",
+    "apparent_magnitude": 0.34,
+    "mass_solar": 1.50
+  },
+  {
+    "name": "Achernar",
+    "constellation": "Eridanus",
+    "distance_ly": 139,
+    "spectral_type": "B6Vep",
+    "apparent_magnitude": 0.46,
+    "mass_solar": 6.70
+  },
+  {
+    "name": "Betelgeuse",
+    "constellation": "Orion",
+    "distance_ly": 548,
+    "spectral_type": "M1Ia",
+    "apparent_magnitude": 0.50,
+    "mass_solar": 16.50
+  },
+  {
+    "name": "Hadar",
+    "constellation": "Centaurus",
+    "distance_ly": 390,
+    "spectral_type": "B1III",
+    "apparent_magnitude": 0.61,
+    "mass_solar": 10.70
+  },
+  {
+    "name": "Altair",
+    "constellation": "Aquila",
+    "distance_ly": 16.7,
+    "spectral_type": "A7V",
+    "apparent_magnitude": 0.77,
+    "mass_solar": 1.86
+  },
+  {
+    "name": "Acrux",
+    "constellation": "Crux",
+    "distance_ly": 321,
+    "spectral_type": "B0.5IV",
+    "apparent_magnitude": 0.77,
+    "mass_solar": 17.80
+  },
+  {
+    "name": "Aldebaran",
+    "constellation": "Taurus",
+    "distance_ly": 65.3,
+    "spectral_type": "K5III",
+    "apparent_magnitude": 0.85,
+    "mass_solar": 1.16
+  },
+  {
+    "name": "Antares",
+    "constellation": "Scorpius",
+    "distance_ly": 550,
+    "spectral_type": "M1.5Iab",
+    "apparent_magnitude": 0.96,
+    "mass_solar": 12.40
+  },
+  {
+    "name": "Spica",
+    "constellation": "Virgo",
+    "distance_ly": 250,
+    "spectral_type": "B1III",
+    "apparent_magnitude": 0.98,
+    "mass_solar": 11.43
+  },
+  {
+    "name": "Pollux",
+    "constellation": "Gemini",
+    "distance_ly": 33.8,
+    "spectral_type": "K0III",
+    "apparent_magnitude": 1.14,
+    "mass_solar": 1.91
+  },
+  {
+    "name": "Fomalhaut",
+    "constellation": "Piscis Austrinus",
+    "distance_ly": 25.1,
+    "spectral_type": "A3V",
+    "apparent_magnitude": 1.16,
+    "mass_solar": 1.92
+  },
+  {
+    "name": "Deneb",
+    "constellation": "Cygnus",
+    "distance_ly": 2615,
+    "spectral_type": "A2Ia",
+    "apparent_magnitude": 1.25,
+    "mass_solar": 19.00
+  },
+  {
+    "name": "Mimosa",
+    "constellation": "Crux",
+    "distance_ly": 280,
+    "spectral_type": "B0.5III",
+    "apparent_magnitude": 1.25,
+    "mass_solar": 16.00
+  },
+  {
+    "name": "Regulus",
+    "constellation": "Leo",
+    "distance_ly": 79.3,
+    "spectral_type": "B8IVn",
+    "apparent_magnitude": 1.35,
+    "mass_solar": 3.80
+  },
+  {
+    "name": "Adhara",
+    "constellation": "Canis Major",
+    "distance_ly": 430,
+    "spectral_type": "B2II",
+    "apparent_magnitude": 1.50,
+    "mass_solar": 12.60
+  },
+  {
+    "name": "Castor",
+    "constellation": "Gemini",
+    "distance_ly": 51.0,
+    "spectral_type": "A1V",
+    "apparent_magnitude": 1.58,
+    "mass_solar": 2.76
+  },
+  {
+    "name": "Gacrux",
+    "constellation": "Crux",
+    "distance_ly": 88.6,
+    "spectral_type": "M3.5III",
+    "apparent_magnitude": 1.59,
+    "mass_solar": 1.30
+  },
+  {
+    "name": "Shaula",
+    "constellation": "Scorpius",
+    "distance_ly": 570,
+    "spectral_type": "B2IV",
+    "apparent_magnitude": 1.62,
+    "mass_solar": 10.40
+  },
+  {
+    "name": "Bellatrix",
+    "constellation": "Orion",
+    "distance_ly": 250,
+    "spectral_type": "B2III",
+    "apparent_magnitude": 1.64,
+    "mass_solar": 8.60
+  },
+  {
+    "name": "Elnath",
+    "constellation": "Taurus",
+    "distance_ly": 134,
+    "spectral_type": "B7III",
+    "apparent_magnitude": 1.65,
+    "mass_solar": 4.80
+  },
+  {
+    "name": "Miaplacidus",
+    "constellation": "Carina",
+    "distance_ly": 111,
+    "spectral_type": "A2III",
+    "apparent_magnitude": 1.67,
+    "mass_solar": 3.50
+  },
+  {
+    "name": "Alnilam",
+    "constellation": "Orion",
+    "distance_ly": 2000,
+    "spectral_type": "B0Ia",
+    "apparent_magnitude": 1.69,
+    "mass_solar": 40.00
+  },
+  {
+    "name": "Alnair",
+    "constellation": "Grus",
+    "distance_ly": 101,
+    "spectral_type": "B6V",
+    "apparent_magnitude": 1.74,
+    "mass_solar": 4.10
+  },
+  {
+    "name": "Alioth",
+    "constellation": "Ursa Major",
+    "distance_ly": 82.6,
+    "spectral_type": "A1III",
+    "apparent_magnitude": 1.77,
+    "mass_solar": 3.30
+  },
+  {
+    "name": "Dubhe",
+    "constellation": "Ursa Major",
+    "distance_ly": 123,
+    "spectral_type": "K0III",
+    "apparent_magnitude": 1.79,
+    "mass_solar": 4.25
+  },
+  {
+    "name": "Mirfak",
+    "constellation": "Perseus",
+    "distance_ly": 510,
+    "spectral_type": "F5Ib",
+    "apparent_magnitude": 1.79,
+    "mass_solar": 8.50
+  },
+  {
+    "name": "Wezen",
+    "constellation": "Canis Major",
+    "distance_ly": 1600,
+    "spectral_type": "F8Ia",
+    "apparent_magnitude": 1.83,
+    "mass_solar": 17.10
+  },
+  {
+    "name": "Sargas",
+    "constellation": "Scorpius",
+    "distance_ly": 300,
+    "spectral_type": "F1II",
+    "apparent_magnitude": 1.86,
+    "mass_solar": 3.50
+  },
+  {
+    "name": "Kaus Australis",
+    "constellation": "Sagittarius",
+    "distance_ly": 143,
+    "spectral_type": "B9.5III",
+    "apparent_magnitude": 1.85,
+    "mass_solar": 3.50
+  },
+  {
+    "name": "Avior",
+    "constellation": "Carina",
+    "distance_ly": 630,
+    "spectral_type": "K3III",
+    "apparent_magnitude": 1.86,
+    "mass_solar": 6.20
+  },
+  {
+    "name": "Alkaid",
+    "constellation": "Ursa Major",
+    "distance_ly": 103.9,
+    "spectral_type": "B3V",
+    "apparent_magnitude": 1.86,
+    "mass_solar": 6.10
+  },
+  {
+    "name": "Menkalinan",
+    "constellation": "Auriga",
+    "distance_ly": 81.1,
+    "spectral_type": "A2IV",
+    "apparent_magnitude": 1.90,
+    "mass_solar": 2.40
+  },
+  {
+    "name": "Atria",
+    "constellation": "Triangulum Australe",
+    "distance_ly": 391,
+    "spectral_type": "K2IIb",
+    "apparent_magnitude": 1.91,
+    "mass_solar": 7.00
+  },
+  {
+    "name": "Alhena",
+    "constellation": "Gemini",
+    "distance_ly": 109,
+    "spectral_type": "A1.5IV",
+    "apparent_magnitude": 1.93,
+    "mass_solar": 2.80
+  },
+  {
+    "name": "Peacock",
+    "constellation": "Pavo",
+    "distance_ly": 179,
+    "spectral_type": "B2IV",
+    "apparent_magnitude": 1.94,
+    "mass_solar": 5.90
+  },
+  {
+    "name": "Alsephina",
+    "constellation": "Vela",
+    "distance_ly": 80.6,
+    "spectral_type": "A1III",
+    "apparent_magnitude": 1.96,
+    "mass_solar": 2.80
+  },
+  {
+    "name": "Mirzam",
+    "constellation": "Canis Major",
+    "distance_ly": 490,
+    "spectral_type": "B1II",
+    "apparent_magnitude": 1.98,
+    "mass_solar": 13.50
+  },
+  {
+    "name": "Alphard",
+    "constellation": "Hydra",
+    "distance_ly": 177,
+    "spectral_type": "K3II",
+    "apparent_magnitude": 1.98,
+    "mass_solar": 3.00
+  },
+  {
+    "name": "Polaris",
+    "constellation": "Ursa Minor",
+    "distance_ly": 433,
+    "spectral_type": "F7Ib",
+    "apparent_magnitude": 1.98,
+    "mass_solar": 5.40
+  },
+  {
+    "name": "Hamal",
+    "constellation": "Aries",
+    "distance_ly": 65.8,
+    "spectral_type": "K2III",
+    "apparent_magnitude": 2.00,
+    "mass_solar": 1.50
+  },
+  {
+    "name": "Diphda",
+    "constellation": "Cetus",
+    "distance_ly": 96.3,
+    "spectral_type": "K0III",
+    "apparent_magnitude": 2.02,
+    "mass_solar": 2.80
+  },
+  {
+    "name": "Nunki",
+    "constellation": "Sagittarius",
+    "distance_ly": 228,
+    "spectral_type": "B2.5V",
+    "apparent_magnitude": 2.05,
+    "mass_solar": 7.80
+  },
+  {
+    "name": "Menkent",
+    "constellation": "Centaurus",
+    "distance_ly": 58.8,
+    "spectral_type": "K0III",
+    "apparent_magnitude": 2.06,
+    "mass_solar": 1.27
+  },
+  {
+    "name": "Alpheratz",
+    "constellation": "Andromeda",
+    "distance_ly": 97.0,
+    "spectral_type": "B8IV",
+    "apparent_magnitude": 2.06,
+    "mass_solar": 3.60
+  },
+  {
+    "name": "Saiph",
+    "constellation": "Orion",
+    "distance_ly": 650,
+    "spectral_type": "B0.5Ia",
+    "apparent_magnitude": 2.06,
+    "mass_solar": 15.50
+  },
+  {
+    "name": "Kochab",
+    "constellation": "Ursa Minor",
+    "distance_ly": 130.9,
+    "spectral_type": "K4III",
+    "apparent_magnitude": 2.08,
+    "mass_solar": 2.20
+  },
+  {
+    "name": "Rasalhague",
+    "constellation": "Ophiuchus",
+    "distance_ly": 48.6,
+    "spectral_type": "A5III",
+    "apparent_magnitude": 2.08,
+    "mass_solar": 2.40
+  },
+  {
+    "name": "Algol",
+    "constellation": "Perseus",
+    "distance_ly": 92.9,
+    "spectral_type": "B8V",
+    "apparent_magnitude": 2.12,
+    "mass_solar": 3.17
+  },
+  {
+    "name": "Denebola",
+    "constellation": "Leo",
+    "distance_ly": 35.9,
+    "spectral_type": "A3V",
+    "apparent_magnitude": 2.14,
+    "mass_solar": 1.78
+  },
+  {
+    "name": "Mizar",
+    "constellation": "Ursa Major",
+    "distance_ly": 82.9,
+    "spectral_type": "A2V",
+    "apparent_magnitude": 2.23,
+    "mass_solar": 2.20
+  },
+  {
+    "name": "Sadr",
+    "constellation": "Cygnus",
+    "distance_ly": 1800,
+    "spectral_type": "F8Iab",
+    "apparent_magnitude": 2.23,
+    "mass_solar": 12.00
+  },
+  {
+    "name": "Eltanin",
+    "constellation": "Draco",
+    "distance_ly": 154,
+    "spectral_type": "K5III",
+    "apparent_magnitude": 2.24,
+    "mass_solar": 1.70
+  },
+  {
+    "name": "Schedar",
+    "constellation": "Cassiopeia",
+    "distance_ly": 228,
+    "spectral_type": "K0IIIa",
+    "apparent_magnitude": 2.24,
+    "mass_solar": 4.00
+  },
+  {
+    "name": "Mintaka",
+    "constellation": "Orion",
+    "distance_ly": 1200,
+    "spectral_type": "O9.5II",
+    "apparent_magnitude": 2.25,
+    "mass_solar": 24.00
+  },
+  {
+    "name": "Caph",
+    "constellation": "Cassiopeia",
+    "distance_ly": 54.7,
+    "spectral_type": "F2III",
+    "apparent_magnitude": 2.28,
+    "mass_solar": 1.90
+  },
+  {
+    "name": "Dschubba",
+    "constellation": "Scorpius",
+    "distance_ly": 491,
+    "spectral_type": "B0.3IV",
+    "apparent_magnitude": 2.29,
+    "mass_solar": 13.00
+  },
+  {
+    "name": "Larawag",
+    "constellation": "Scorpius",
+    "distance_ly": 63.7,
+    "spectral_type": "K2III",
+    "apparent_magnitude": 2.29,
+    "mass_solar": 1.40
+  },
+  {
+    "name": "Merak",
+    "constellation": "Ursa Major",
+    "distance_ly": 79.7,
+    "spectral_type": "A1V",
+    "apparent_magnitude": 2.37,
+    "mass_solar": 2.70
+  },
+  {
+    "name": "Ankaa",
+    "constellation": "Phoenix",
+    "distance_ly": 85.0,
+    "spectral_type": "K0III",
+    "apparent_magnitude": 2.39,
+    "mass_solar": 1.10
+  },
+  {
+    "name": "Girtab",
+    "constellation": "Scorpius",
+    "distance_ly": 460,
+    "spectral_type": "B1.5III",
+    "apparent_magnitude": 2.39,
+    "mass_solar": 8.00
+  },
+  {
+    "name": "Enif",
+    "constellation": "Pegasus",
+    "distance_ly": 690,
+    "spectral_type": "K2Ib",
+    "apparent_magnitude": 2.39,
+    "mass_solar": 9.90
+  },
+  {
+    "name": "Scheat",
+    "constellation": "Pegasus",
+    "distance_ly": 196,
+    "spectral_type": "M2.5II",
+    "apparent_magnitude": 2.42,
+    "mass_solar": 2.10
+  },
+  {
+    "name": "Sabik",
+    "constellation": "Ophiuchus",
+    "distance_ly": 88.0,
+    "spectral_type": "A2V",
+    "apparent_magnitude": 2.43,
+    "mass_solar": 2.40
+  },
+  {
+    "name": "Phecda",
+    "constellation": "Ursa Major",
+    "distance_ly": 83.2,
+    "spectral_type": "A0V",
+    "apparent_magnitude": 2.44,
+    "mass_solar": 2.60
+  },
+  {
+    "name": "Aludra",
+    "constellation": "Canis Major",
+    "distance_ly": 2000,
+    "spectral_type": "B5Ia",
+    "apparent_magnitude": 2.45,
+    "mass_solar": 15.00
+  },
+  {
+    "name": "Markab",
+    "constellation": "Pegasus",
+    "distance_ly": 133,
+    "spectral_type": "B9III",
+    "apparent_magnitude": 2.48,
+    "mass_solar": 2.60
+  },
+  {
+    "name": "Unukalhai",
+    "constellation": "Serpens",
+    "distance_ly": 74.0,
+    "spectral_type": "K2III",
+    "apparent_magnitude": 2.63,
+    "mass_solar": 1.60
+  },
+  {
+    "name": "Sheratan",
+    "constellation": "Aries",
+    "distance_ly": 59.6,
+    "spectral_type": "A5V",
+    "apparent_magnitude": 2.64,
+    "mass_solar": 1.90
+  },
+  {
+    "name": "Zubenelgenubi",
+    "constellation": "Libra",
+    "distance_ly": 75.8,
+    "spectral_type": "A3IV",
+    "apparent_magnitude": 2.75,
+    "mass_solar": 2.10
+  },
+  {
+    "name": "Rukbat",
+    "constellation": "Sagittarius",
+    "distance_ly": 182,
+    "spectral_type": "B8V",
+    "apparent_magnitude": 3.96,
+    "mass_solar": 3.20
+  }
+]
