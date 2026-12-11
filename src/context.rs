@@ -308,6 +308,21 @@ impl ExecutionContext {
         })
     }
 
+    /// The last assistant text anywhere in the log, including a working turn
+    /// that also asked for a tool. [`Self::final_result`] deliberately skips
+    /// such a turn; the step cap keeps its text as partial output.
+    pub fn last_assistant_message(&self) -> Option<&str> {
+        self.events.iter().rev().find_map(|event| {
+            event.content.iter().rev().find_map(|item| match item {
+                ContentItem::Message {
+                    role: MessageRole::Assistant,
+                    content,
+                } => Some(content.as_str()),
+                _ => None,
+            })
+        })
+    }
+
     pub fn state(&self) -> &BTreeMap<String, Value> {
         &self.state
     }

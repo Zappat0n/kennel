@@ -166,7 +166,7 @@ fn a_run_calls_the_namespaced_tool_with_the_server_schema() {
     assert!(output.status.success(), "exit: {}", output.status);
     assert_eq!(
         stdout(&output),
-        "5\ntokens: prompt=214 completion=31 total=245\n"
+        "answer: 5\ntokens: prompt=214 completion=31 total=245\nstatus=ok steps=2\n"
     );
     assert_eq!(
         stderr(&output),
@@ -302,7 +302,7 @@ fn a_server_that_dies_mid_run_is_an_observation_not_a_crash() {
     assert!(output.status.success(), "exit: {}", output.status);
     assert_eq!(
         stdout(&output),
-        "5\ntokens: prompt=214 completion=31 total=245\n"
+        "answer: 5\ntokens: prompt=214 completion=31 total=245\nstatus=ok steps=2\n"
     );
 
     let stderr = stderr(&output);

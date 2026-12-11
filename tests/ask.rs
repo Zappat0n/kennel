@@ -77,7 +77,7 @@ fn chat_mock(server: &mut Server, model: &str, content: &str) -> mockito::Mock {
 }
 
 #[test]
-fn ask_prints_the_answer_then_one_tokens_line() {
+fn ask_prints_a_labelled_answer_usage_and_status() {
     let dir = workspace();
     let mut server = Server::new();
     let mock = chat_mock(&mut server, "test-model", PROMPT);
@@ -92,7 +92,7 @@ fn ask_prints_the_answer_then_one_tokens_line() {
     assert!(output.status.success(), "exit: {}", output.status);
     assert_eq!(
         stdout(&output),
-        "Paris.\ntokens: prompt=18 completion=2 total=20\n"
+        "answer: Paris.\ntokens: prompt=18 completion=2 total=20\nstatus=ok steps=1\n"
     );
     assert!(output.stderr.is_empty(), "stderr: {:?}", stderr(&output));
 }
@@ -118,7 +118,7 @@ fn a_content_newline_does_not_add_a_second_one() {
     assert!(output.status.success(), "exit: {}", output.status);
     assert_eq!(
         stdout(&output),
-        "Paris.\ntokens: prompt=18 completion=2 total=20\n"
+        "answer: Paris.\ntokens: prompt=18 completion=2 total=20\nstatus=ok steps=1\n"
     );
 }
 
@@ -140,7 +140,9 @@ fn a_401_exits_1_with_one_error_line_and_no_answer() {
 
     mock.assert();
     assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
-    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+    // No answer and no usage: the call never produced a response. The terminal
+    // status still says why the run ended.
+    assert_eq!(stdout(&output), "status=failed steps=0\n");
 
     let stderr = stderr(&output);
     assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
@@ -191,7 +193,7 @@ fn the_base_url_flag_overrides_the_configured_base_url() {
     mock.assert();
     assert!(output.status.success(), "exit: {}", output.status);
     assert!(
-        stdout(&output).starts_with("Paris.\n"),
+        stdout(&output).starts_with("answer: Paris.\n"),
         "stdout: {:?}",
         stdout(&output)
     );
@@ -284,7 +286,7 @@ fn an_unknown_flag_is_a_usage_error() {
 }
 
 #[test]
-fn trace_is_four_contiguous_lines_on_stderr_and_stdout_is_unchanged() {
+fn trace_is_step_grouped_on_stderr_and_stdout_stays_answer_only() {
     let dir = workspace();
     let mut server = Server::new();
     let mock = server
@@ -308,11 +310,10 @@ fn trace_is_four_contiguous_lines_on_stderr_and_stdout_is_unchanged() {
     assert!(output.status.success(), "exit: {}", output.status);
     assert_eq!(
         stdout(&output),
-        "4\ntokens: prompt=18 completion=2 total=20\n"
+        "answer: 4\ntokens: prompt=18 completion=2 total=20\nstatus=ok steps=1\n"
     );
 
-    // The task says "timestamps masked"; the trace prints no timestamp at all,
-    // so there is nothing to mask and this comparison is exact.
+    // The trace prints no timestamp, so this comparison is exact.
     assert_eq!(
         stderr(&output),
         include_str!("fixtures/trace/ask_trace.golden")
@@ -382,49 +383,18 @@ fn a_provider_error_under_trace_reports_failed_without_the_key() {
 
     mock.assert();
     assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
-    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+    // The run failed before any response, so there is no event to trace; the
+    // terminal status carries the outcome.
+    assert_eq!(stdout(&output), "status=failed steps=0\n");
 
     let stderr = stderr(&output);
-    let started = stderr
-        .find("run.started")
-        .unwrap_or_else(|| panic!("no run.started in stderr: {stderr:?}"));
-    let request = stderr
-        .find("provider.request")
-        .unwrap_or_else(|| panic!("no provider.request in stderr: {stderr:?}"));
-    let finished = stderr
-        .find("run.finished status=failed")
-        .unwrap_or_else(|| panic!("no failed run.finished in stderr: {stderr:?}"));
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
     assert!(
-        started < request && request < finished,
-        "out of order: {stderr:?}"
+        stderr.starts_with("error: authentication failed"),
+        "stderr: {stderr:?}"
     );
+    assert!(!stderr.contains("[trace]"), "stderr: {stderr:?}");
     assert!(!stderr.contains(SECRET), "key leaked to stderr");
-}
-
-#[test]
-fn an_absent_finish_reason_renders_unknown() {
-    let dir = workspace();
-    let mut server = Server::new();
-    let body = r#"{"choices":[{"message":{"role":"assistant","content":"4"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
-    let mock = server
-        .mock("POST", "/chat/completions")
-        .with_status(200)
-        .with_body(body)
-        .create();
-
-    let output = run(kennel(&dir)
-        .args(["What is 2 + 2?", "--trace"])
-        .env("KENNEL_BASE_URL", server.url())
-        .env("KENNEL_API_KEY", "test")
-        .env("KENNEL_MODEL", "test-model"));
-
-    mock.assert();
-    assert!(output.status.success(), "exit: {}", output.status);
-    assert!(
-        stderr(&output).contains("finish=unknown"),
-        "stderr: {:?}",
-        stderr(&output)
-    );
 }
 
 #[test]
@@ -472,7 +442,7 @@ fn a_tool_call_round_trip_prints_the_call_and_sums_both_replies() {
     assert!(output.status.success(), "exit: {}", output.status);
     assert_eq!(
         stdout(&output),
-        "7006652\ntokens: prompt=214 completion=31 total=245\n"
+        "answer: 7006652\ntokens: prompt=214 completion=31 total=245\nstatus=ok steps=2\n"
     );
     assert_eq!(
         stderr(&output),
@@ -518,7 +488,7 @@ fn a_failing_tool_is_an_observation_the_model_receives() {
         .create();
 
     let output = run(kennel(&dir)
-        .arg(PROMPT)
+        .args([PROMPT, "--trace"])
         .env("KENNEL_BASE_URL", server.url())
         .env("KENNEL_API_KEY", "test")
         .env("KENNEL_MODEL", "test-model"));
@@ -528,12 +498,17 @@ fn a_failing_tool_is_an_observation_the_model_receives() {
     assert!(output.status.success(), "exit: {}", output.status);
     assert_eq!(
         stdout(&output),
-        "I cannot divide by zero.\ntokens: prompt=130 completion=12 total=142\n"
+        "answer: I cannot divide by zero.\ntokens: prompt=130 completion=12 total=142\nstatus=ok steps=2\n"
     );
-    assert!(
-        stderr(&output).contains("-> error: division by zero"),
-        "stderr: {:?}",
-        stderr(&output)
+    // The tool failure is one `tool.result` observation; the run continues and
+    // the model's recovery is the final response.
+    assert_eq!(
+        stderr(&output),
+        concat!(
+            "[trace] step=1 event=tool.call tool=calculator args={\"expression\":\"1/0\"}\n",
+            "[trace] step=1 event=tool.result ok=false error=\"division by zero\"\n",
+            "[trace] step=2 event=provider.response final=true\n",
+        )
     );
 }
 
@@ -595,7 +570,7 @@ fn invalid_tool_arguments_are_an_error_observation_and_the_run_continues() {
     assert!(output.status.success(), "exit: {}", output.status);
     assert_eq!(
         stdout(&output),
-        "The arguments were not JSON; please retry.\ntokens: prompt=130 completion=12 total=142\n"
+        "answer: The arguments were not JSON; please retry.\ntokens: prompt=130 completion=12 total=142\nstatus=ok steps=2\n"
     );
     assert_eq!(
         stderr(&output),
@@ -622,12 +597,15 @@ fn the_loop_stops_at_eight_provider_calls() {
 
     mock.assert();
     assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
-    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "tokens: prompt=1600 completion=80 total=1680\nstatus=max_steps steps=8\n"
+    );
 
     let stderr = stderr(&output);
     assert!(
-        stderr.contains("error: tool loop did not finish within 8 steps"),
-        "stderr: {stderr:?}"
+        !stderr.contains("error:"),
+        "the cap is a status, not a generic error: {stderr:?}"
     );
     assert_eq!(
         stderr
@@ -636,5 +614,111 @@ fn the_loop_stops_at_eight_provider_calls() {
             .count(),
         8,
         "stderr: {stderr:?}"
+    );
+}
+
+/// A cap that stops a working turn keeps that turn's text: `answer:` carries
+/// the partial output and the status says the run did not reach a final answer.
+#[test]
+fn max_steps_keeps_the_partial_text_of_a_working_turn() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let body = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"Let me compute.","tool_calls":[{"id":"call_1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"1234*5678\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":200,"completion_tokens":10}}"#;
+    let mock = server
+        .mock("POST", "/chat/completions")
+        .expect(1)
+        .with_status(200)
+        .with_body(body)
+        .create();
+
+    let output = run(kennel(&dir)
+        .args([PROMPT, "--max-steps", "1"])
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
+    assert_eq!(
+        stdout(&output),
+        "answer: Let me compute.\ntokens: prompt=200 completion=10 total=210\nstatus=max_steps steps=1\n"
+    );
+}
+
+/// The flag the proof uses: one provider call, then the cap. The trace groups
+/// the call and its result in the same step and the run reports `max_steps`.
+#[test]
+fn max_steps_one_stops_after_one_step_and_prints_max_steps() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let mock = server
+        .mock("POST", "/chat/completions")
+        .expect(1)
+        .with_status(200)
+        .with_body(CHAT_TOOL_CALL)
+        .create();
+
+    let output = run(kennel(&dir)
+        .args([PROMPT, "--max-steps", "1", "--trace"])
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
+    assert_eq!(
+        stdout(&output),
+        "tokens: prompt=200 completion=10 total=210\nstatus=max_steps steps=1\n"
+    );
+    assert_eq!(
+        stderr(&output),
+        concat!(
+            "[trace] step=1 event=tool.call tool=calculator args={\"expression\":\"1234*5678\"}\n",
+            "[trace] step=1 event=tool.result ok=true output=\"7006652\"\n",
+        )
+    );
+}
+
+#[test]
+fn max_steps_without_a_value_is_a_usage_error_and_makes_no_request() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let mock = server.mock("POST", "/chat/completions").expect(0).create();
+
+    let output = run(kennel(&dir)
+        .args([PROMPT, "--max-steps"])
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert_eq!(output.status.code(), Some(2), "exit: {}", output.status);
+    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+    assert!(
+        stderr(&output).contains("Usage"),
+        "stderr: {:?}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn max_steps_zero_is_a_usage_error_and_makes_no_request() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let mock = server.mock("POST", "/chat/completions").expect(0).create();
+
+    let output = run(kennel(&dir)
+        .args([PROMPT, "--max-steps", "0"])
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert_eq!(output.status.code(), Some(2), "exit: {}", output.status);
+    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+    assert!(
+        stderr(&output).contains("Usage"),
+        "stderr: {:?}",
+        stderr(&output)
     );
 }

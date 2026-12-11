@@ -12,6 +12,8 @@
 //! them without a terminal. That is what lets the rendering change without
 //! touching the loop (T-v03-05).
 
+use std::fmt;
+
 use serde_json::Value;
 
 use crate::context::{Author, ContentItem, ExecutionContext, MessageRole, ToolStatus};
@@ -31,44 +33,83 @@ pub struct Agent {
     pub max_steps: u32,
 }
 
+/// How a run ended. The terminal status the CLI prints, and the value a caller
+/// branches on; a tool error never selects [`RunStatus::Failed`] (FR-203,
+/// FR-204).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStatus {
+    Ok,
+    MaxSteps,
+    Failed,
+}
+
+impl RunStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunStatus::Ok => "ok",
+            RunStatus::MaxSteps => "max_steps",
+            RunStatus::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for RunStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// What a run produced. `output` is the final answer when there is one; the
 /// context is the whole log, so a caller can render or persist it later.
 pub struct AgentOutcome {
     pub output: Option<String>,
+    /// The last assistant text when the step cap stopped a run before an answer.
+    /// A working turn that carried text and a tool call is partial output, not a
+    /// final answer.
+    pub partial_output: Option<String>,
     pub context: ExecutionContext,
     /// Summed over every provider call in the run, not just the last one.
     pub usage: Usage,
     /// The provider failure that ended the run, if one did.
     pub error: Option<ProviderError>,
-    /// The step cap stopped a run that had no answer yet.
-    pub stopped_at_cap: bool,
+    pub status: RunStatus,
 }
 
 /// The run's only side channel. Each variant carries borrowed views, so a
 /// callback cannot retain them past the call.
+///
+/// `step` is the run's step as the log derives it: the response event and the
+/// tool events it triggers share one step, and the next response starts the
+/// next one. A provider response is reported after its event is appended, so a
+/// tool-call turn and its results all carry the same number.
 pub enum AgentEvent<'a> {
-    RunStarted {
-        input: &'a str,
-    },
-    ProviderRequest {
-        model: &'a str,
-        messages: usize,
-    },
     ProviderResponse {
+        step: u32,
         usage: &'a Usage,
         finish: Option<&'a str>,
+        /// The response ended the run: it carried assistant text and no call.
+        final_answer: bool,
     },
-    /// `args` and `observation` are the text to display: compact JSON (or the
-    /// preserved raw string) and the line's right-hand side. The observation the
-    /// model receives is the same text except for invalid arguments, where the
-    /// result keeps `invalid arguments: …` without the display's `error: `.
-    ToolFinished {
+    /// The call the model made, reported before the tool runs.
+    ToolCall {
+        step: u32,
         name: &'a str,
         args: &'a str,
+    },
+    /// The call's outcome. `observation` is the line's right-hand side as the
+    /// CLI displays it, so a tool failure carries its `error: ` prefix. The
+    /// observation the model receives is the same text except for invalid
+    /// arguments, where the result keeps `invalid arguments: …` without that
+    /// prefix.
+    ToolResult {
+        step: u32,
+        name: &'a str,
+        args: &'a str,
+        status: ToolStatus,
         observation: &'a str,
     },
     RunFinished {
-        status: &'a str,
+        status: RunStatus,
     },
 }
 
@@ -111,8 +152,6 @@ impl Agent {
             },
         );
 
-        on_event(AgentEvent::RunStarted { input: prompt });
-
         let mut usage = Usage::default();
         let mut iterations: u32 = 0;
 
@@ -123,41 +162,52 @@ impl Agent {
             iterations += 1;
 
             if let Some(error) = self.step(client, &mut context, &mut usage, on_event) {
-                on_event(AgentEvent::RunFinished { status: "failed" });
+                on_event(AgentEvent::RunFinished {
+                    status: RunStatus::Failed,
+                });
 
                 return AgentOutcome {
                     output: None,
+                    partial_output: None,
                     context,
                     usage,
                     error: Some(error),
-                    stopped_at_cap: false,
+                    status: RunStatus::Failed,
                 };
             }
         }
 
         match context.final_result().map(str::to_owned) {
             Some(output) => {
-                on_event(AgentEvent::RunFinished { status: "ok" });
+                on_event(AgentEvent::RunFinished {
+                    status: RunStatus::Ok,
+                });
 
                 AgentOutcome {
                     output: Some(output),
+                    partial_output: None,
                     context,
                     usage,
                     error: None,
-                    stopped_at_cap: false,
+                    status: RunStatus::Ok,
                 }
             }
             None => {
-                // Today's CLI prints `status=failed` when the cap stops the run;
-                // the distinct `max_steps` status is T-v03-05's change.
-                on_event(AgentEvent::RunFinished { status: "failed" });
+                // The cap is its own outcome, not a generic failure: the partial
+                // text stays available and the status says why the run stopped.
+                let partial_output = context.last_assistant_message().map(str::to_owned);
+
+                on_event(AgentEvent::RunFinished {
+                    status: RunStatus::MaxSteps,
+                });
 
                 AgentOutcome {
                     output: None,
+                    partial_output,
                     context,
                     usage,
                     error: None,
-                    stopped_at_cap: true,
+                    status: RunStatus::MaxSteps,
                 }
             }
         }
@@ -189,25 +239,14 @@ impl Agent {
 
         let wire = request.wire();
 
-        on_event(AgentEvent::ProviderRequest {
-            model: &self.model,
-            messages: wire.messages.len(),
-        });
-
         let response = client.chat(&wire);
 
-        // A failed call produced no response to report, and today's trace has no
-        // `provider.response` line for it. Emitting the event here would add a
-        // meaningless `tokens=0/0 finish=unknown`, so the error is returned
-        // before the event — the one ordering the no-output-change rule fixes.
+        // A failed call produced no response to report, so there is no
+        // `provider.response` event; the run reports `failed` at its own
+        // terminal point.
         if let Some(error) = response.error {
             return Some(error);
         }
-
-        on_event(AgentEvent::ProviderResponse {
-            usage: &response.usage,
-            finish: response.finish_reason.as_deref(),
-        });
 
         usage.prompt_tokens += response.usage.prompt_tokens;
         usage.completion_tokens += response.usage.completion_tokens;
@@ -225,11 +264,26 @@ impl Agent {
             })
             .collect();
 
+        let has_text = response
+            .content
+            .iter()
+            .any(|item| matches!(item, ContentItem::Message { .. }));
+
         // The response is one agent event whether it carries text, calls or both,
         // which is what keeps the assistant turn one wire message.
         if !response.content.is_empty() {
             context.append(Author::Agent, response.content);
         }
+
+        let step = context.current_step();
+        let final_answer = calls.is_empty() && has_text;
+
+        on_event(AgentEvent::ProviderResponse {
+            step,
+            usage: &response.usage,
+            finish: response.finish_reason.as_deref(),
+            final_answer,
+        });
 
         if calls.is_empty() {
             return None;
@@ -238,12 +292,21 @@ impl Agent {
         let mut results = Vec::with_capacity(calls.len());
 
         for (tool_call_id, name, arguments) in calls {
-            let (status, observation, display_args, display_observation) =
-                self.act(context, &name, &arguments);
+            let display_args = display_arguments(&arguments);
 
-            on_event(AgentEvent::ToolFinished {
+            on_event(AgentEvent::ToolCall {
+                step,
                 name: &name,
                 args: &display_args,
+            });
+
+            let (status, observation, display_observation) = self.act(context, &name, &arguments);
+
+            on_event(AgentEvent::ToolResult {
+                step,
+                name: &name,
+                args: &display_args,
+                status,
                 observation: &display_observation,
             });
 
@@ -267,29 +330,23 @@ impl Agent {
     /// answered with an error observation and the tool is never invoked. The
     /// model may correct the arguments on the next turn.
     ///
-    /// Returns the result's status, the observation the model receives, the
-    /// arguments to display and the observation to display — the last one
-    /// carries the `error: ` prefix the CLI printed before this type existed.
+    /// Returns the result's status, the observation the model receives and the
+    /// observation to display — the last one carries the `error: ` prefix the
+    /// CLI prints, while the model receives a tool failure as `error: …` and an
+    /// invalid call as `invalid arguments: …`.
     fn act(
         &self,
         context: &ExecutionContext,
         name: &str,
         arguments: &Value,
-    ) -> (ToolStatus, String, String, String) {
+    ) -> (ToolStatus, String, String) {
         if let Value::Object(_) = arguments {
-            let display_args = arguments.to_string();
-
             return match self.tools.run(name, context, arguments) {
-                Ok(result) => (ToolStatus::Success, result.clone(), display_args, result),
+                Ok(result) => (ToolStatus::Success, result.clone(), result),
                 Err(error) => {
                     let observation = format!("error: {error}");
 
-                    (
-                        ToolStatus::Error,
-                        observation.clone(),
-                        display_args,
-                        observation,
-                    )
+                    (ToolStatus::Error, observation.clone(), observation)
                 }
             };
         }
@@ -307,8 +364,17 @@ impl Agent {
         (
             ToolStatus::Error,
             observation.clone(),
-            raw,
             format!("error: {observation}"),
         )
+    }
+}
+
+/// The text a Call displays: compact JSON for an object, the preserved raw
+/// string otherwise.
+fn display_arguments(arguments: &Value) -> String {
+    match arguments {
+        Value::Object(_) => arguments.to_string(),
+        Value::String(raw) => raw.clone(),
+        other => other.to_string(),
     }
 }

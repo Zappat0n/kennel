@@ -117,7 +117,7 @@ Everything is planned. Nothing is shipped.
 
 ## 3. Run lifecycle
 
-**Built at:** v0.8. Before that a "run" is one process with three outcomes — `ok`, `max_steps`, `failed` — printed to the terminal. At v0.3 the `Agent` owns that process's loop: `run` appends the user's input, calls `step` until the folded log yields a final answer or the cap stops it, and reports each phase through a callback; the CLI only renders what it reports (T-v03-04).
+**Built at:** v0.8. Before that a "run" is one process with three outcomes — `ok`, `max_steps`, `failed` — printed to the terminal as `status=<outcome> steps=<n>`; the cap is its own status and keeps the last working turn's text as partial output. At v0.3 the `Agent` owns that process's loop: `run` appends the user's input, calls `step` until the folded log yields a final answer or the cap stops it, and reports each event through a callback; the CLI only renders what it reports (T-v03-04, T-v03-05).
 
 Statuses: `queued`, `running`, `waiting_approval`, `succeeded`, `failed`, `cancelled`, `budget_exceeded`, `timed_out`, `max_steps`. The last six are terminal.
 
@@ -183,7 +183,7 @@ Rules:
 - **Unparseable tool arguments are kept, not dropped.** A `ToolCall` whose `arguments` did not parse — or parsed to something other than an object — stores the raw string. The loop echoes it back verbatim in the assistant turn and answers it with an error `ToolResult` (`invalid arguments: …`) without invoking the tool, so the model can correct itself (T-v03-03).
 - **Heartbeats are not events.** They write `runs.heartbeat_at` (FR-209). An idle run must not grow the log.
 - **The `ContentItem` enum is closed at v0.3.** An unknown `type` is a parse error, not an "unknown event" row. Forward compatibility is a v0.8 store decision (T-v08-04); nothing at v0.3 promises that a future reader can read today's rows, or the reverse.
-- **Terminal status is run state, not v0.3 content.** The status vocabulary is `succeeded`, `failed`, `cancelled`, `budget_exceeded`, `timed_out`, `max_steps` (FR-203); there is no `run.succeeded` / `run.failed` content variant. At v0.3 the outcome is the CLI's printed result and exit code, and the store records the terminal status at v0.8 (T-v08-04).
+- **Terminal status is run state, not v0.3 content.** The status vocabulary is `succeeded`, `failed`, `cancelled`, `budget_exceeded`, `timed_out`, `max_steps` (FR-203); there is no `run.succeeded` / `run.failed` content variant. At v0.3 the outcome is the CLI's `status=… steps=…` line and exit code — `ok` exits 0, `max_steps` and `failed` exit 1 — and the store records the terminal status at v0.8 (T-v08-04).
 - **No new variants for capabilities that are ordinary work.** Plan/reflect (FR-801/802), memory recall (FR-505), skills (FR-406), knowledge search (FR-704) and agent-as-tool with child runs (FR-1002) are expressed with `ToolCall`/`ToolResult`; children are linked by `runs.parent_run_id`, not by a variant.
 
 ## 5. Reconstruction
@@ -202,7 +202,9 @@ A resumed run (after approval, cancel-check, or crash recovery) continues the sa
 
 ## 6. Streaming model
 
-**Built at:** CLI at v0.3 (T-v03-05), UI at v0.8 (T-v08-05). v0.1 prints plain log lines and is replaced by the typed trace, not extended.
+**Built at:** CLI at v0.3 (T-v03-05), UI at v0.8 (T-v08-05). v0.1 prints plain log lines and is replaced by the step-grouped trace, not extended.
+
+The CLI trace is `[trace] step=N event=…` on stderr: one line per tool call and its result, which share the step that produced them, and one `provider.response final=true` line when a response ended the run. The step is the same one the log derives, not a second counter. Stdout carries `answer: …`, the summed `tokens:` line and the terminal `status=… steps=…`, so the trace never pollutes the answer.
 
 One log, two consumers, no fan-out.
 
