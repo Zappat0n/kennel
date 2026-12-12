@@ -77,16 +77,6 @@ pub struct EmbeddingConfig {
     pub embedding_model: String,
 }
 
-impl From<&Config> for EmbeddingConfig {
-    fn from(config: &Config) -> Self {
-        EmbeddingConfig {
-            base_url: config.base_url.clone(),
-            api_key: config.api_key.clone(),
-            embedding_model: config.embedding_model.clone(),
-        }
-    }
-}
-
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")

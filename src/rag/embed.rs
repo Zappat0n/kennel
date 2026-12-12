@@ -252,22 +252,17 @@ mod tests {
     use mockito::Server;
 
     use super::*;
-    use crate::config::{Config, DEFAULT_BASE_URL, DEFAULT_EMBEDDING_MODEL, ENV_API_KEY, Source};
+    use crate::config::{DEFAULT_BASE_URL, DEFAULT_EMBEDDING_MODEL};
 
-    fn config(base_url: String) -> Config {
-        Config {
-            base_url,
-            model: "test-model".to_owned(),
-            embedding_model: DEFAULT_EMBEDDING_MODEL.to_owned(),
-            api_key: "test".to_owned(),
-            api_key_source: Source::Env(ENV_API_KEY),
-        }
-    }
-
-    /// The embedding view of [`config`]: the same provider, without the chat
-    /// model, which is what `corpus add` and `search` resolve.
+    /// The three-field embedding view that `corpus add` and `search` resolve: the
+    /// same provider, without the chat model. The stub server never reads the key,
+    /// so the value only has to be present.
     fn embeddings(base_url: String) -> EmbeddingConfig {
-        EmbeddingConfig::from(&config(base_url))
+        EmbeddingConfig {
+            base_url,
+            api_key: "test".to_owned(),
+            embedding_model: DEFAULT_EMBEDDING_MODEL.to_owned(),
+        }
     }
 
     fn embedder(base_url: String) -> Embedder {
