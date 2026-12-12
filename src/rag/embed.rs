@@ -154,18 +154,25 @@ impl Embedder {
             })?;
 
         let status = response.status().as_u16();
-        let body = response
-            .text()
-            .map_err(|error| RagError::EmbeddingTransport {
-                message: error.to_string(),
-            })?;
 
         if !(200..300).contains(&status) {
+            let body = crate::text::error_body(response).map_err(|error| {
+                RagError::EmbeddingTransport {
+                    message: error.to_string(),
+                }
+            })?;
+
             return Err(RagError::EmbeddingStatus {
                 status,
                 body: crate::text::error_summary(&body),
             });
         }
+
+        let body = response
+            .text()
+            .map_err(|error| RagError::EmbeddingTransport {
+                message: error.to_string(),
+            })?;
 
         parse(&body, inputs.len())
     }

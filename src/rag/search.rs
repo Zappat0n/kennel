@@ -46,13 +46,55 @@ pub struct Hit {
     pub snippet: String,
 }
 
+/// Whether a knowledge base can answer a query at all, and with which model.
+///
+/// This is the one place the policy lives, so the CLI's prologue and
+/// [`search`]'s own guard cannot drift apart: both call [`readiness`] rather
+/// than each re-deriving the same three-way answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Readiness {
+    /// No knowledge base with that name.
+    Missing,
+    /// Nothing to rank: no pinned model, or no chunk carrying a vector.
+    Idle,
+    /// A query can be ranked; embed it with this model.
+    Ready(String),
+}
+
+/// Decides what a query against `knowledge_base` can do, before spending a call.
+///
+/// `None` from [`store::embedding_target`] is [`Readiness::Missing`]: there is no
+/// row, so there is nothing to rank and no model to rank it with. A row whose
+/// `embedding_model` is `NULL` was written before v0.4-02, and a row with a model
+/// but no chunk whose `embedding` is set has nothing to score — both are
+/// [`Readiness::Idle`], and re-running `corpus add` is what fills either. Anything
+/// left is [`Readiness::Ready`] with the model the corpus was pinned to.
+///
+/// Neither read leaves the state file — a row lookup and an `EXISTS` — so every
+/// answer here costs no network call; only [`Readiness::Ready`] leads to one.
+pub fn readiness(connection: &Connection, knowledge_base: &str) -> Result<Readiness, RagError> {
+    let Some(target) = store::embedding_target(connection, knowledge_base)? else {
+        return Ok(Readiness::Missing);
+    };
+
+    let Some(model) = target.model else {
+        return Ok(Readiness::Idle);
+    };
+
+    if !store::has_embedded_chunks(connection, knowledge_base)? {
+        return Ok(Readiness::Idle);
+    }
+
+    Ok(Readiness::Ready(model))
+}
+
 /// Embeds one query and ranks the knowledge base's chunks against it.
 ///
-/// A knowledge base that does not exist is [`RagError::MissingKnowledgeBase`],
-/// the same answer `corpus remove` gives. One that predates embeddings has no
-/// model to embed with, and one that has a model but no embedded chunk has nothing
-/// to score: both have no hits and make no network call. Re-running `corpus add`
-/// is what fills either.
+/// Whether there is anything to rank, and with which model, is [`readiness`]'s
+/// decision — and this re-asks it, so a library caller that never saw the CLI's
+/// prologue cannot turn a missing knowledge base into an empty answer. A base that
+/// is missing is [`RagError::MissingKnowledgeBase`], the same answer `corpus
+/// remove` gives; an idle one has no hits and makes no network call.
 pub fn search(
     connection: &Connection,
     embedder: &Embedder,
@@ -61,19 +103,18 @@ pub fn search(
     k: usize,
     min_score: f32,
 ) -> Result<Vec<Hit>, RagError> {
-    let Some(target) = store::embedding_target(connection, knowledge_base)? else {
-        return Err(RagError::MissingKnowledgeBase {
-            name: knowledge_base.to_owned(),
-        });
+    let model = match readiness(connection, knowledge_base)? {
+        Readiness::Missing => {
+            return Err(RagError::MissingKnowledgeBase {
+                name: knowledge_base.to_owned(),
+            });
+        }
+        Readiness::Idle => return Ok(Vec::new()),
+        Readiness::Ready(model) => model,
     };
 
-    let Some(model) = target.model else {
-        return Ok(Vec::new());
-    };
-
-    // Nothing can be a hit when no chunk carries a vector, and nowhere to put one
-    // when `k` is zero: answer before spending a provider call on the query.
-    if k == 0 || !store::has_embedded_chunks(connection, knowledge_base)? {
+    // Nowhere to put a hit when `k` is zero, so the query is not embedded.
+    if k == 0 {
         return Ok(Vec::new());
     }
 
@@ -373,6 +414,112 @@ mod tests {
         assert_eq!(
             cut.chars().filter(|character| *character == '🦀').count(),
             SNIPPET_CHARS - 1
+        );
+    }
+
+    /// A state file holding one knowledge base `demo`, pinned to `model` when
+    /// there is one, with each of `embeddings` stored as a chunk of `moon.md`.
+    ///
+    /// `None` for the model is a corpus from before v0.4-02, which
+    /// [`store::upsert_knowledge_base`] cannot write — it always takes a model —
+    /// so the column is cleared the way that migration would have left it.
+    fn demo(model: Option<&str>, embeddings: &[Option<Vec<f32>>]) -> Connection {
+        let connection = Connection::open_in_memory().expect("in-memory database");
+        store::init(&connection).expect("the corpus tables");
+        store::migrate(&connection).expect("the embedding columns");
+
+        store::upsert_knowledge_base(
+            &connection,
+            "demo",
+            "docs",
+            "2026-12-01T00:00:00Z",
+            model.unwrap_or_default(),
+            None,
+        )
+        .expect("the knowledge base");
+
+        if model.is_none() {
+            connection
+                .execute("UPDATE knowledge_bases SET embedding_model = NULL", [])
+                .expect("a corpus from before embeddings");
+        }
+
+        let document =
+            store::upsert_document(&connection, "demo", "moon.md").expect("the document");
+
+        for (index, embedding) in embeddings.iter().enumerate() {
+            store::insert_chunk(
+                &connection,
+                document,
+                index as i64 + 1,
+                "the Moon orbits Earth",
+                embedding.as_deref(),
+            )
+            .expect("the chunk");
+        }
+
+        connection
+    }
+
+    /// A name the state file does not hold is the one answer that cannot be
+    /// empty: `search` must still error on it, `k == 0` or not.
+    #[test]
+    fn an_unknown_name_is_missing() {
+        let connection = demo(Some("text-embedding-3-small"), &[]);
+
+        assert_eq!(
+            readiness(&connection, "absent").expect("the state file reads"),
+            Readiness::Missing
+        );
+    }
+
+    /// A corpus from before v0.4-02 has vectors but no model, so there is no model
+    /// to embed a query with. Both vectors are present and irrelevant: without a
+    /// model the corpus is idle.
+    #[test]
+    fn a_corpus_without_a_model_is_idle() {
+        let connection = demo(None, &[Some(vec![1.0, 0.0])]);
+
+        assert_eq!(
+            readiness(&connection, "demo").expect("the state file reads"),
+            Readiness::Idle
+        );
+    }
+
+    #[test]
+    fn a_model_with_no_chunk_is_idle() {
+        let connection = demo(Some("text-embedding-3-small"), &[]);
+
+        assert_eq!(
+            readiness(&connection, "demo").expect("the state file reads"),
+            Readiness::Idle
+        );
+    }
+
+    /// A chunk whose embedding call did not include it stays in the corpus with a
+    /// `NULL` vector and is not searchable, so a model with only those is idle.
+    #[test]
+    fn a_model_with_only_null_vectors_is_idle() {
+        let connection = demo(Some("text-embedding-3-small"), &[None]);
+
+        assert_eq!(
+            readiness(&connection, "demo").expect("the state file reads"),
+            Readiness::Idle
+        );
+    }
+
+    /// One embedded chunk is enough to rank, and the model the answer carries is
+    /// the one the corpus was pinned to — not the one the caller arrived with.
+    #[test]
+    fn a_model_with_an_embedded_chunk_is_ready() {
+        let connection = demo(
+            Some("text-embedding-3-small"),
+            &[None, Some(vec![1.0, 0.0])],
+        );
+
+        assert_eq!(
+            readiness(&connection, "demo").expect("the state file reads"),
+            Readiness::Ready("text-embedding-3-small".to_owned())
         );
     }
 }

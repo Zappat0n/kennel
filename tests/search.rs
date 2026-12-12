@@ -527,8 +527,9 @@ fn an_embedding_model_mismatch_names_both_models() {
 }
 
 /// The vector length can only be compared after the provider answers, so a corpus
-/// that changes length is refused before the write transaction: both numbers are
-/// named, and the stored `dimensions` and chunk rows are left as they were.
+/// that changes length is refused inside the write transaction, before any row is
+/// written: both numbers are named, and the stored `dimensions` and chunk rows are
+/// left as they were.
 #[test]
 fn a_changed_vector_length_is_refused_and_leaves_the_corpus_unchanged() {
     let state = workspace();

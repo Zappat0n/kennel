@@ -235,6 +235,20 @@ impl LlmClient {
         };
 
         let status = response.status().as_u16();
+
+        if !(200..300).contains(&status) {
+            let body = match crate::text::error_body(response) {
+                Ok(body) => body,
+                Err(error) => {
+                    return LlmResponse::failed(ProviderError::Network {
+                        message: error.to_string(),
+                    });
+                }
+            };
+
+            return LlmResponse::failed(classify(status, &body));
+        }
+
         let body = match response.text() {
             Ok(body) => body,
             Err(error) => {
@@ -243,10 +257,6 @@ impl LlmClient {
                 });
             }
         };
-
-        if !(200..300).contains(&status) {
-            return LlmResponse::failed(classify(status, &body));
-        }
 
         parse_success(&body)
     }

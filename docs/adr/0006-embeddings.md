@@ -16,7 +16,7 @@ Two things have to be decided here that the PRD does not: how a vector becomes a
 
 **The vector is a little-endian `f32` blob.** `chunks.embedding` is `BLOB` and holds `value.to_le_bytes()` for each component in order; `knowledge_bases.dimensions` is that blob's length in floats, and is what lets a stored vector be compared with a query vector's length. A blob whose length is not a multiple of four decodes to the whole values it holds and its shorter vector is then skipped by the length check, never read out of bounds.
 
-**One model per knowledge base.** `knowledge_bases.embedding_model` is written on every ingest and the stored value wins over the caller's: adding to an existing corpus whose model differs is refused with both names and the way out (`corpus remove <name>` then add again), before any embedding call — two models' vectors are not in the same space, so mixing them would produce scores that look like retrieval and are not. The same refusal covers a produced vector length that differs from the stored `dimensions`, because that is the same problem wearing a different hat. A row from v0.4-01 has `NULL` for both, so it adopts the caller's model instead of facing a mismatch.
+**One model per knowledge base.** `knowledge_bases.embedding_model` is written on every ingest and the stored value wins over the caller's: adding to an existing corpus whose model differs is refused with both names and the way out (`corpus remove <name>` then add again), before any embedding call — two models' vectors are not in the same space, so mixing them would produce scores that look like retrieval and are not. The same refusal covers a produced vector length that differs from the stored `dimensions`, because that is the same problem wearing a different hat. A row from v0.4-01 has `NULL` for both, so it adopts the caller's model instead of facing a mismatch. The pin is re-read inside the ingest's write transaction, and that read is the authoritative one, so two overlapping `corpus add` runs cannot pin the same base to two models or two lengths: the commit that loses the race is refused by SQLite rather than mixing vectors.
 
 **64 inputs per request.** The client sends `texts.chunks(64)`, so a 41-chunk corpus is one request and 65 chunks are two. This is our cap, not the provider's limit: the gateway accepted 2048 inputs in one request when measured (below). It is a documented constant rather than a flag because nothing at v0.4 has a reason to change it.
 
@@ -45,7 +45,7 @@ Measured on 2026-12-12 on the development machine, against the configured gatewa
 
 The `corpus add` and `search` paths were also exercised against a local stub `/embeddings` endpoint in `tests/corpus.rs` and `tests/search.rs`, which is what runs in CI. The numbers above are the live run, not the stub's.
 
-A provider error body is echoed only after `crate::text::scrub_secrets` has replaced a `Bearer <token>` run and any key-shaped identifier with `[redacted]`, because the body is the gateway's own text and may reflect the request it was sent; the result is then collapsed and capped like every other error line.
+A provider error body is read through the same 1 MiB cap as the fetch tool — a body over it keeps only the cap — and is echoed only after `crate::text::scrub_secrets` has replaced a `Bearer <token>` run and any key-shaped identifier with `[redacted]`, because the body is the gateway's own text and may reflect the request it was sent; the result is then collapsed and capped like every other error line.
 
 ## Consequences
 

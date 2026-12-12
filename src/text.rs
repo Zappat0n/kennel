@@ -8,6 +8,8 @@
 //! echoed from a provider, so a credential in it is replaced before the text is
 //! printed.
 
+use std::io::Read;
+
 const REDACTED: &str = "[redacted]";
 
 /// How long an identifier-shaped run has to be before it is treated as a secret.
@@ -18,6 +20,14 @@ const BEARER: &str = "Bearer";
 
 /// The cap on a provider error body before it is printed.
 pub(crate) const MAX_ERROR_BODY_CHARS: usize = 300;
+
+/// The most bytes of a provider error body that is read at all.
+///
+/// It mirrors the fetch tool's 1 MiB response cap ([`crate::tools::http_fetch`]),
+/// so a misconfigured base URL or a hostile gateway cannot stream an unbounded
+/// body into memory on the error path. Only the prefix is ever looked at, and
+/// [`MAX_ERROR_BODY_CHARS`] cuts it to one line long before this matters.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 1024 * 1024;
 
 /// Collapses whitespace to single spaces and caps at `max_chars`, `…` last when it
 /// had to cut.
@@ -111,6 +121,25 @@ pub(crate) fn error_summary(body: &str) -> String {
     }
 
     flat
+}
+
+/// Reads a bounded prefix of an error body.
+///
+/// The status is known before the body is touched, so this is only called on the
+/// failing branch — but that branch still holds the whole body otherwise, and an
+/// unbounded error response would be read into memory whole. At most
+/// [`MAX_ERROR_BODY_BYTES`] are read; the bytes past the cap are dropped rather
+/// than reported, because exceeding a cap is not this function's error. The bytes
+/// are decoded with [`String::from_utf8_lossy`] because the cut can split a
+/// multi-byte character, and a body that is not UTF-8 is still worth printing.
+pub(crate) fn error_body(reader: impl Read) -> std::io::Result<String> {
+    let mut bytes = Vec::new();
+
+    reader
+        .take(MAX_ERROR_BODY_BYTES as u64)
+        .read_to_end(&mut bytes)?;
+
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Whether a character continues an identifier-shaped run.
@@ -281,5 +310,34 @@ mod tests {
 
         assert!(!summary.contains("SECRET"), "summary: {summary}");
         assert!(summary.contains("[redacted]"), "summary: {summary}");
+    }
+
+    /// The cap is inclusive: a body of exactly the cap is read whole.
+    #[test]
+    fn an_error_body_of_exactly_the_byte_cap_is_read_whole() {
+        let body = vec![b'a'; MAX_ERROR_BODY_BYTES];
+        let read = error_body(std::io::Cursor::new(&body)).expect("a body is read");
+
+        assert_eq!(read.len(), MAX_ERROR_BODY_BYTES);
+    }
+
+    /// One byte over the cap is dropped, not a failure: the read stops at the cap.
+    #[test]
+    fn an_error_body_one_byte_over_the_cap_keeps_only_the_cap() {
+        let mut body = vec![b'a'; MAX_ERROR_BODY_BYTES];
+        body.push(b'a');
+        let read = error_body(std::io::Cursor::new(&body)).expect("a body is read");
+
+        assert_eq!(read.len(), MAX_ERROR_BODY_BYTES);
+    }
+
+    /// A cut can split a multi-byte character, and a non-UTF-8 body is still text.
+    #[test]
+    fn an_error_body_that_is_not_utf8_is_decoded_lossily() {
+        let read = error_body(std::io::Cursor::new([0xffu8, 0xfe, b'a']))
+            .expect("invalid UTF-8 is not a read failure");
+
+        assert!(read.contains('\u{FFFD}'), "read: {read:?}");
+        assert!(read.ends_with('a'), "read: {read:?}");
     }
 }

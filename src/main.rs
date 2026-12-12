@@ -926,15 +926,13 @@ fn corpus_remove(name: &str) -> ExitCode {
 /// ingested with, so the config's default only matters for a corpus that has
 /// none yet.
 ///
-/// The checks are ordered by what each one needs, so a command that answers from
-/// the state file alone never asks for a key. A state file that is not there and a
-/// name that is not in it are answered first, matching `corpus remove` and
-/// creating nothing; a corpus ingested before embeddings existed has no model to
-/// embed the query with, and one with no embedded chunk has nothing to score, so
-/// both answer no hits without resolving the config or touching the network. Only
-/// a corpus with a model and at least one vector resolves the config (a missing key
-/// or base URL is exit 2, like `ask`) and embeds the query. No hits is a successful
-/// answer that prints nothing at all.
+/// [`rag::search::readiness`] answers, from the state file alone, whether there is
+/// anything to rank and with which model: no state file and no such name are a
+/// missing knowledge base, matching `corpus remove`, and no pinned model or no
+/// embedded chunk is no hits. Only a ready corpus resolves the config (a missing
+/// key or base URL is exit 2, like `ask`) and embeds the query, so a no-key
+/// machine is never asked to resolve config for a question the state file already
+/// answers. No hits is a successful answer that prints nothing at all.
 fn search(query: &str, name: &str, k: usize, min_score: f32) -> ExitCode {
     let connection = match open_state_if_present() {
         Ok(Some(connection)) => connection,
@@ -942,26 +940,10 @@ fn search(query: &str, name: &str, k: usize, min_score: f32) -> ExitCode {
         Err(code) => return code,
     };
 
-    let target = match rag::embedding_target(&connection, name) {
-        Ok(Some(target)) => target,
-        Ok(None) => return missing_knowledge_base(name),
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
-    };
-
-    // A corpus from before T-v04-02 was never embedded: there is no model to embed
-    // the query with and no vector to compare, so the answer is no hits. Reading
-    // the config first would make a no-key machine fail on a question the corpus
-    // already answers.
-    if target.model.is_none() {
-        return ExitCode::SUCCESS;
-    }
-
-    // The same answer for a corpus that has a model but no chunk carrying a
-    // vector — an empty document is enough to make one: there is nothing to score,
-    // so the query is never embedded and no key is needed to say so.
-    match rag::has_embedded_chunks(&connection, name) {
-        Ok(true) => {}
-        Ok(false) => return ExitCode::SUCCESS,
+    match rag::search::readiness(&connection, name) {
+        Ok(rag::search::Readiness::Missing) => return missing_knowledge_base(name),
+        Ok(rag::search::Readiness::Idle) => return ExitCode::SUCCESS,
+        Ok(rag::search::Readiness::Ready(_)) => {}
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     }
 
