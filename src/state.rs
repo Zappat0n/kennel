@@ -103,10 +103,13 @@ pub fn path() -> Result<PathBuf, StateError> {
 
 /// Opens the state file, creating its directory and its schema when absent.
 ///
-/// Every open applies the pragmas ADR 0003 fixes — WAL, `synchronous=NORMAL`,
-/// a busy timeout, `foreign_keys=ON` — and then the corpus schema, which is
-/// idempotent. `foreign_keys=ON` is per connection, so it is not a property the
-/// file carries; without it `corpus remove` would not cascade.
+/// Every open applies the pragmas ADR 0003 fixes — the busy timeout first, then
+/// WAL, `synchronous=NORMAL` and `foreign_keys=ON` — and then the corpus schema,
+/// which is idempotent. The timeout comes first because the WAL conversion takes
+/// an exclusive lock: applied afterwards, a concurrent writer would make the
+/// conversion fail immediately instead of waiting. `foreign_keys=ON` is per
+/// connection, so it is not a property the file carries; without it
+/// `corpus remove` would not cascade.
 pub fn open() -> Result<Connection, StateError> {
     let dir = state_dir()?;
 
@@ -122,9 +125,9 @@ pub fn open() -> Result<Connection, StateError> {
     })?;
 
     connection
-        .pragma_update(None, "journal_mode", "WAL")
+        .busy_timeout(BUSY_TIMEOUT)
+        .and_then(|()| connection.pragma_update(None, "journal_mode", "WAL"))
         .and_then(|()| connection.pragma_update(None, "synchronous", "NORMAL"))
-        .and_then(|()| connection.busy_timeout(BUSY_TIMEOUT))
         .and_then(|()| connection.pragma_update(None, "foreign_keys", "ON"))
         .map_err(|source| StateError::Pragma {
             path: path.clone(),

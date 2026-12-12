@@ -35,10 +35,11 @@ impl ChunkConfig {
         Ok(ChunkConfig { size, overlap })
     }
 
-    /// How far each window moves. Validated, so it is never zero for a config
-    /// built through [`ChunkConfig::new`].
+    /// How far each window moves. Validated, so [`ChunkConfig::new`] never
+    /// produces a zero; a struct literal bypassing the validation still yields
+    /// at least one character per step rather than underflowing.
     pub fn step(&self) -> usize {
-        self.size - self.overlap
+        self.size.saturating_sub(self.overlap).max(1)
     }
 }
 
@@ -51,7 +52,8 @@ pub enum ChunkConfigError {
 /// Splits `text` into consecutive windows of `config.size` scalar values.
 ///
 /// A struct literal can bypass [`ChunkConfig::new`]; a zero window then yields
-/// no chunks rather than looping forever.
+/// no chunks and an overlap at or above the window advances by one character,
+/// rather than underflowing and looping forever.
 pub fn chunk(text: &str, config: ChunkConfig) -> Vec<String> {
     if config.size == 0 {
         return Vec::new();
@@ -63,7 +65,7 @@ pub fn chunk(text: &str, config: ChunkConfig) -> Vec<String> {
         return Vec::new();
     }
 
-    let step = config.step().max(1);
+    let step = config.step();
     let mut chunks = Vec::new();
     let mut start = 0;
 
@@ -238,5 +240,22 @@ mod tests {
             .len(),
             5
         );
+    }
+
+    /// A struct literal whose overlap exceeds the window would underflow
+    /// `size - overlap`; the step must stay at least one character so chunking
+    /// terminates instead of panicking.
+    #[test]
+    fn an_unvalidated_overlap_above_the_size_still_chunks() {
+        let config = ChunkConfig {
+            size: 1,
+            overlap: 5,
+        };
+
+        assert_eq!(config.step(), 1);
+
+        let chunks = chunk("hello", config);
+
+        assert_eq!(chunks, vec!["h", "e", "l", "l", "o"]);
     }
 }

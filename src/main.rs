@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -8,7 +9,7 @@ use kennel::config::{self, Overrides};
 use kennel::context::{ContentItem, Event, ExecutionContext, MessageRole, ToolStatus};
 use kennel::llm::{Chat, LlmClient};
 use kennel::mcp;
-use kennel::rag::{self, ChunkConfig};
+use kennel::rag::{self, ChunkConfig, Listing};
 use kennel::registry::ToolRegistry;
 use kennel::replay::ReplayClient;
 use kennel::request::LlmRequest;
@@ -440,12 +441,16 @@ fn parse_context(args: &[String]) -> Command {
 ///
 /// The three subcommands are separate shapes: `list` takes nothing and `remove`
 /// takes exactly one name, so a stray flag is a usage error rather than
-/// something to ignore.
+/// something to ignore. An empty name is refused for `remove` for the same
+/// reason `add` refuses one: it would reach the state file as a knowledge base
+/// nothing can cite.
 fn parse_corpus(args: &[String]) -> Command {
     match args {
         [subcommand, rest @ ..] if subcommand == "add" => parse_corpus_add(rest),
         [subcommand] if subcommand == "list" => Command::CorpusList,
-        [subcommand, name] if subcommand == "remove" => Command::CorpusRemove(name.clone()),
+        [subcommand, name] if subcommand == "remove" && !name.trim().is_empty() => {
+            Command::CorpusRemove(name.clone())
+        }
         _ => Command::Usage,
     }
 }
@@ -701,21 +706,11 @@ fn corpus_list() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let name_width = listings
-        .iter()
-        .map(|listing| listing.name.chars().count())
-        .max()
-        .unwrap_or(0);
-    let root_width = listings
-        .iter()
-        .map(|listing| listing.root.chars().count())
-        .max()
-        .unwrap_or(0);
-    let documents_width = listings
-        .iter()
-        .map(|listing| format!("{} documents", listing.documents).chars().count())
-        .max()
-        .unwrap_or(0);
+    let name_width = max_width(&listings, |listing| Cow::Borrowed(listing.name.as_str()));
+    let root_width = max_width(&listings, |listing| Cow::Borrowed(listing.root.as_str()));
+    let documents_width = max_width(&listings, |listing| {
+        Cow::Owned(format!("{} documents", listing.documents))
+    });
 
     let lines: Vec<String> = listings
         .iter()
@@ -730,6 +725,16 @@ fn corpus_list() -> ExitCode {
         .collect();
 
     emit(io::stdout(), &lines.join("\n"), ExitCode::SUCCESS)
+}
+
+/// The widest cell in a column, in characters rather than bytes, so the padding
+/// the rows use lines up whatever the names contain.
+fn max_width<'a>(listings: &'a [Listing], project: impl Fn(&'a Listing) -> Cow<'a, str>) -> usize {
+    listings
+        .iter()
+        .map(|listing| project(listing).chars().count())
+        .max()
+        .unwrap_or(0)
 }
 
 /// `corpus remove <name>`: deletes the knowledge base, its documents and their

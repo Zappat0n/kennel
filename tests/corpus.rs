@@ -134,6 +134,36 @@ fn add_prints_the_proof_line_and_list_prints_the_aligned_line() {
 }
 
 #[test]
+fn custom_chunk_flags_set_the_window_and_the_chunk_count() {
+    let state = workspace();
+
+    let added = run(kennel(&state).args([
+        "corpus",
+        "add",
+        "tests/fixtures/corpus/moon.md",
+        "--name",
+        "small",
+        "--size",
+        "100",
+        "--overlap",
+        "20",
+    ]));
+
+    assert!(added.status.success(), "exit: {}", added.status);
+    // moon.md is 1229 characters: windows at 0, 80, … up to the final tail,
+    // so the 80-character step gives 16 chunks.
+    assert_eq!(
+        stdout(&added),
+        "small: 1 documents, 16 chunks (size=100 overlap=20)\n"
+    );
+    assert_eq!(stderr(&added), "");
+
+    let connection = connect(&state);
+    assert_eq!(document_paths(&connection), vec!["moon.md".to_owned()]);
+    assert_eq!(count(&connection, "chunks"), 16);
+}
+
+#[test]
 fn list_of_an_untouched_state_prints_nothing_and_creates_no_file() {
     let state = workspace();
 
@@ -400,7 +430,7 @@ fn a_missing_path_is_a_named_error() {
 fn usage_errors_exit_2_with_the_usage_line_and_touch_nothing() {
     let state = workspace();
 
-    let cases: [&[&str]; 7] = [
+    let cases: [&[&str]; 9] = [
         &["corpus", "add", FIXTURE_CORPUS],
         &["corpus", "add", "--name", "demo"],
         &[
@@ -432,6 +462,8 @@ fn usage_errors_exit_2_with_the_usage_line_and_touch_nothing() {
         ],
         &["corpus", "add", FIXTURE_CORPUS, "--name"],
         &["corpus", "bogus"],
+        &["corpus", "remove", ""],
+        &["corpus", "remove", "  "],
     ];
 
     for args in cases {
