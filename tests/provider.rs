@@ -26,6 +26,7 @@ fn config(base_url: String) -> Config {
         base_url,
         model: "test-model".to_owned(),
         api_key: "test".to_owned(),
+        embedding_model: "text-embedding-3-small".to_owned(),
         api_key_source: Source::Env(ENV_API_KEY),
     }
 }

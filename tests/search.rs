@@ -1,0 +1,633 @@
+//! End-to-end checks of `kennel search`: embedding, cosine ranking, the
+//! threshold, the top-k cut, the citation format and the batch cap.
+//!
+//! Every child runs from the repository root with its own `KENNEL_STATE_DIR` and
+//! is pointed at a stub `/embeddings` endpoint whose vectors are a function of
+//! the input text, so the ranking is fixed by this file rather than by a real
+//! provider. No test needs a key or a network.
+
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+
+use mockito::{Matcher, ServerGuard};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+/// The vectors the stub answers. A query is embedded with the same function as a
+/// chunk, so the fixed values are what make three known chunks rank in a known
+/// order: `perigee` scores 0.99 against the query, `orbits` 0.80, and the
+/// unrelated document 0.00. Any other query — the unrelated one — scores at most
+/// 0.00 against all three, which is below the 0.35 threshold.
+fn vector_for(text: &str) -> Vec<f32> {
+    if text == "moon perigee" {
+        vec![1.0, 0.0, 0.0]
+    } else if text.contains("perigee") {
+        vec![0.9, 0.1, 0.0]
+    } else if text.contains("orbits") {
+        vec![0.8, 0.6, 0.0]
+    } else if text.contains("Bananas") {
+        vec![0.0, 0.0, 1.0]
+    } else {
+        vec![0.0, -1.0, 0.0]
+    }
+}
+
+/// A stub endpoint that answers `vector_for` for each input, and optionally
+/// records how many inputs each request carried.
+fn stub(sizes: Option<Arc<Mutex<Vec<usize>>>>) -> ServerGuard {
+    let mut server = mockito::Server::new();
+
+    server
+        .mock("POST", "/embeddings")
+        .with_body_from_request(move |request| {
+            let body = request
+                .body()
+                .expect("the stub reads the request body")
+                .clone();
+            let parsed: Value = serde_json::from_slice(&body).expect("the request body is JSON");
+            let inputs = parsed
+                .get("input")
+                .and_then(|input| input.as_array())
+                .expect("the request carries an input list");
+
+            if let Some(sizes) = &sizes {
+                sizes
+                    .lock()
+                    .expect("the request log is not poisoned")
+                    .push(inputs.len());
+            }
+
+            let data: Vec<Value> = inputs
+                .iter()
+                .enumerate()
+                .map(|(index, input)| {
+                    let text = input.as_str().expect("each input is a string");
+                    json!({"index": index, "embedding": vector_for(text)})
+                })
+                .collect();
+
+            serde_json::to_vec(&json!({ "data": data })).expect("the stub body serializes")
+        })
+        .create();
+
+    server
+}
+
+fn workspace() -> TempDir {
+    tempfile::tempdir().expect("failed to create a temp directory")
+}
+
+/// Three documents, one chunk each: two about the Moon and one unrelated, so a
+/// query about the Moon has one clear first hit, one second and one below the
+/// threshold.
+fn corpus() -> TempDir {
+    let directory = workspace();
+
+    std::fs::write(
+        directory.path().join("perigee.txt"),
+        "The Moon's perigee is 356,500 km.",
+    )
+    .expect("the perigee fixture is written");
+    std::fs::write(directory.path().join("orbit.txt"), "The Moon orbits Earth.")
+        .expect("the orbit fixture is written");
+    std::fs::write(directory.path().join("fruit.txt"), "Bananas are yellow.")
+        .expect("the fruit fixture is written");
+
+    directory
+}
+
+/// The binary, run from the repository root, with an isolated state directory and
+/// the stub as the provider.
+fn kennel(state: &TempDir, server: &ServerGuard) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kennel"));
+    command
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("KENNEL_STATE_DIR", state.path().join("state"))
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model")
+        .env_remove("KENNEL_EMBEDDING_MODEL");
+    command
+}
+
+/// A child with no provider configuration at all: the three names a provider
+/// needs are removed, and the working directory is the temp directory so the
+/// repository's `.env` cannot supply them either. A command that still answers
+/// therefore cannot have needed a key.
+fn kennel_without_provider(state: &TempDir) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kennel"));
+    command
+        .current_dir(state.path())
+        .env("KENNEL_STATE_DIR", state.path().join("state"))
+        .env_remove("KENNEL_API_KEY")
+        .env_remove("KENNEL_BASE_URL")
+        .env_remove("KENNEL_MODEL")
+        .env_remove("KENNEL_EMBEDDING_MODEL");
+    command
+}
+
+/// A child with the stub provider and a key, but no chat model. It runs inside the
+/// temp directory for the same reason as [`kennel_without_provider`]: a repository
+/// `.env` would otherwise supply the very variable the test removes.
+fn kennel_without_chat_model(state: &TempDir, server: &ServerGuard) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kennel"));
+    command
+        .current_dir(state.path())
+        .env("KENNEL_STATE_DIR", state.path().join("state"))
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env_remove("KENNEL_MODEL")
+        .env_remove("KENNEL_EMBEDDING_MODEL");
+    command
+}
+
+/// The v0.4-01 schema, before T-v04-02 added the embedding columns. Written by the
+/// test rather than by the binary, so what is migrated is the file a user already
+/// has.
+const V0_4_01_SCHEMA: &str = "
+CREATE TABLE knowledge_bases (
+    name TEXT PRIMARY KEY,
+    root TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE documents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kb TEXT NOT NULL REFERENCES knowledge_bases(name) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    UNIQUE(kb, path)
+);
+CREATE TABLE chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    UNIQUE(document_id, ordinal)
+);
+";
+
+/// A state file as v0.4-01 left it: one knowledge base with no embedding model and
+/// one chunk with no vector.
+fn write_v0_4_01_state(state: &TempDir) {
+    std::fs::create_dir_all(state.path().join("state")).expect("the state directory is created");
+
+    let connection = rusqlite::Connection::open(state_file(state)).expect("the old file opens");
+    connection
+        .execute_batch(V0_4_01_SCHEMA)
+        .expect("the old schema is written");
+    connection
+        .execute_batch(
+            "INSERT INTO knowledge_bases (name, root, created_at)
+             VALUES ('old', 'docs', '2026-12-01T00:00:00Z');
+             INSERT INTO documents (kb, path) VALUES ('old', 'notes.md');
+             INSERT INTO chunks (document_id, ordinal, text)
+             VALUES (1, 1, 'text from before embeddings');",
+        )
+        .expect("the old rows are written");
+}
+
+fn run(command: &mut Command) -> Output {
+    command.output().expect("failed to run the kennel binary")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).expect("stdout is not UTF-8")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).expect("stderr is not UTF-8")
+}
+
+fn state_file(state: &TempDir) -> std::path::PathBuf {
+    state.path().join("state").join("state.sqlite3")
+}
+
+/// Ingests the three-document fixture and asserts the add itself succeeded, so a
+/// later failure is about search and not about ingest.
+fn ingest(state: &TempDir, server: &ServerGuard) {
+    let directory = corpus();
+    let path = directory.path().to_string_lossy().into_owned();
+    let added = run(kennel(state, server).args(["corpus", "add", &path, "--name", "demo"]));
+
+    assert!(added.status.success(), "ingest exit: {}", added.status);
+    assert_eq!(
+        stdout(&added),
+        "demo: 3 documents, 3 chunks (size=800 overlap=100)\n"
+    );
+}
+
+#[test]
+fn search_ranks_the_chunks_and_prints_the_exact_lines() {
+    let state = workspace();
+    let server = stub(None);
+    ingest(&state, &server);
+
+    let searched =
+        run(kennel(&state, &server).args(["search", "moon perigee", "--corpus", "demo"]));
+
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(
+        stdout(&searched),
+        "0.99  perigee.txt#1  The Moon's perigee is 356,500 km.\n\
+         0.80  orbit.txt#1    The Moon orbits Earth.\n"
+    );
+    assert_eq!(stderr(&searched), "");
+}
+
+#[test]
+fn min_score_cuts_the_lower_hit() {
+    let state = workspace();
+    let server = stub(None);
+    ingest(&state, &server);
+
+    let searched = run(kennel(&state, &server).args([
+        "search",
+        "moon perigee",
+        "--corpus",
+        "demo",
+        "--min-score",
+        "0.9",
+    ]));
+
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(
+        stdout(&searched),
+        "0.99  perigee.txt#1  The Moon's perigee is 356,500 km.\n"
+    );
+    assert_eq!(stderr(&searched), "");
+}
+
+#[test]
+fn k_truncates_to_the_highest_scores() {
+    let state = workspace();
+    let server = stub(None);
+    ingest(&state, &server);
+
+    let searched = run(kennel(&state, &server).args([
+        "search",
+        "moon perigee",
+        "--corpus",
+        "demo",
+        "--k",
+        "1",
+    ]));
+
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(
+        stdout(&searched),
+        "0.99  perigee.txt#1  The Moon's perigee is 356,500 km.\n"
+    );
+}
+
+/// A query with no chunk above the threshold is a successful answer that prints
+/// nothing — not an error, and not a blank line.
+#[test]
+fn an_unrelated_query_prints_nothing_and_exits_0() {
+    let state = workspace();
+    let server = stub(None);
+    ingest(&state, &server);
+
+    let searched =
+        run(kennel(&state, &server).args(["search", "unrelated tofu", "--corpus", "demo"]));
+
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(stdout(&searched), "");
+    assert_eq!(stderr(&searched), "");
+}
+
+/// `search` shares `corpus remove`'s policy: a name that cannot exist is an error
+/// and the state file is not created just to report it.
+#[test]
+fn a_missing_corpus_exits_1_and_creates_no_state_file() {
+    let state = workspace();
+    let server = stub(None);
+
+    let searched = run(kennel(&state, &server).args(["search", "moon", "--corpus", "ghost"]));
+
+    assert_eq!(searched.status.code(), Some(1), "exit: {}", searched.status);
+    assert_eq!(stdout(&searched), "");
+    assert_eq!(
+        stderr(&searched),
+        "error: knowledge base 'ghost' does not exist\n"
+    );
+    assert!(
+        !state_file(&state).exists(),
+        "search created a state file it did not need"
+    );
+}
+
+/// The missing-corpus answer needs nothing but the state path, so it must not ask
+/// for a provider: with no key, no base URL and no model set, the command still
+/// names the knowledge base and exits 1.
+#[test]
+fn a_missing_corpus_needs_no_key_to_say_so() {
+    let state = workspace();
+
+    let searched =
+        run(kennel_without_provider(&state).args(["search", "moon", "--corpus", "ghost"]));
+
+    assert_eq!(searched.status.code(), Some(1), "exit: {}", searched.status);
+    assert_eq!(stdout(&searched), "");
+    assert_eq!(
+        stderr(&searched),
+        "error: knowledge base 'ghost' does not exist\n"
+    );
+    assert!(
+        !state_file(&state).exists(),
+        "search created a state file it did not need"
+    );
+}
+
+/// A corpus that was never embedded has no model to embed the query with, so it
+/// answers no hits before the config is resolved. With no key that is the only way
+/// this can exit 0, and the stub watching for zero requests proves it made none.
+#[test]
+fn an_unembedded_corpus_answers_no_hits_without_a_key_or_a_request() {
+    let state = workspace();
+    write_v0_4_01_state(&state);
+
+    let mut server = mockito::Server::new();
+    let mock = server.mock("POST", "/embeddings").expect(0).create();
+
+    let searched = run(kennel_without_provider(&state)
+        .env("KENNEL_BASE_URL", server.url())
+        .args(["search", "moon", "--corpus", "old"]));
+
+    mock.assert();
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(stdout(&searched), "");
+    assert_eq!(stderr(&searched), "");
+}
+
+/// The batch cap is 64 inputs per request, so 65 chunks need two requests and no
+/// request may exceed the cap. Chunks are 10 characters and non-overlapping, so
+/// one 650-character document produces exactly 65 of them.
+#[test]
+fn sixty_five_chunks_are_embedded_in_two_requests_of_at_most_the_cap() {
+    let state = workspace();
+    let sizes = Arc::new(Mutex::new(Vec::new()));
+    let server = stub(Some(Arc::clone(&sizes)));
+    let directory = workspace();
+    let path = directory.path().join("long.txt");
+    std::fs::write(&path, "a".repeat(650)).expect("the long fixture is written");
+    let path = path.to_string_lossy().into_owned();
+
+    let added = run(kennel(&state, &server).args([
+        "corpus",
+        "add",
+        &path,
+        "--name",
+        "batch",
+        "--size",
+        "10",
+        "--overlap",
+        "0",
+    ]));
+
+    assert!(added.status.success(), "exit: {}", added.status);
+    assert_eq!(
+        stdout(&added),
+        "batch: 1 documents, 65 chunks (size=10 overlap=0)\n"
+    );
+
+    let sizes = sizes.lock().expect("the request log reads").clone();
+
+    assert_eq!(sizes, vec![64, 1], "requests carried {sizes:?} inputs");
+    assert!(
+        sizes.iter().all(|size| *size <= 64),
+        "a request exceeded the cap: {sizes:?}"
+    );
+}
+
+/// The corpus's stored model wins: `--embedding-model` names it once, and a later
+/// add with another model is refused with both names and the `corpus remove` way
+/// out. Re-adding with the same model is allowed and prints the same line.
+#[test]
+fn an_embedding_model_mismatch_names_both_models() {
+    let state = workspace();
+    let server = stub(None);
+    let directory = corpus();
+    let path = directory.path().to_string_lossy().into_owned();
+
+    let first = run(kennel(&state, &server).args([
+        "corpus",
+        "add",
+        &path,
+        "--name",
+        "demo",
+        "--embedding-model",
+        "custom-model",
+    ]));
+    assert!(first.status.success(), "exit: {}", first.status);
+
+    let mismatched = run(kennel(&state, &server).args([
+        "corpus",
+        "add",
+        &path,
+        "--name",
+        "demo",
+        "--embedding-model",
+        "other-model",
+    ]));
+
+    assert_eq!(
+        mismatched.status.code(),
+        Some(1),
+        "exit: {}",
+        mismatched.status
+    );
+    assert_eq!(stdout(&mismatched), "");
+
+    let stderr = stderr(&mismatched);
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
+    assert!(stderr.contains("'demo'"), "stderr: {stderr:?}");
+    assert!(stderr.contains("custom-model"), "stderr: {stderr:?}");
+    assert!(stderr.contains("other-model"), "stderr: {stderr:?}");
+    assert!(stderr.contains("corpus remove demo"), "stderr: {stderr:?}");
+
+    let again = run(kennel(&state, &server).args([
+        "corpus",
+        "add",
+        &path,
+        "--name",
+        "demo",
+        "--embedding-model",
+        "custom-model",
+    ]));
+
+    assert!(again.status.success(), "exit: {}", again.status);
+    assert_eq!(
+        stdout(&again),
+        "demo: 3 documents, 3 chunks (size=800 overlap=100)\n"
+    );
+}
+
+/// The model resolves like every other config field: the flag first, then
+/// `KENNEL_EMBEDDING_MODEL`. Here the environment names the corpus's model, and a
+/// later flag is refused for differing from it — which is what proves the
+/// environment value reached the ingest.
+#[test]
+fn the_embedding_model_resolves_from_the_environment_when_the_flag_is_absent() {
+    let state = workspace();
+    let server = stub(None);
+    let directory = corpus();
+    let path = directory.path().to_string_lossy().into_owned();
+
+    let added = run(kennel(&state, &server)
+        .env("KENNEL_EMBEDDING_MODEL", "env-model")
+        .args(["corpus", "add", &path, "--name", "demo"]));
+    assert!(added.status.success(), "exit: {}", added.status);
+
+    let mismatched = run(kennel(&state, &server).args([
+        "corpus",
+        "add",
+        &path,
+        "--name",
+        "demo",
+        "--embedding-model",
+        "flag-model",
+    ]));
+
+    assert_eq!(
+        mismatched.status.code(),
+        Some(1),
+        "exit: {}",
+        mismatched.status
+    );
+
+    let stderr = stderr(&mismatched);
+    assert!(stderr.contains("env-model"), "stderr: {stderr:?}");
+    assert!(stderr.contains("flag-model"), "stderr: {stderr:?}");
+}
+
+/// Neither embedding command names a chat model, so `KENNEL_MODEL` is not
+/// required: a corpus ingests and answers through the stub with it absent. The
+/// child runs inside the temp directory, so the repository's `.env` cannot supply
+/// the variable this test proves unnecessary.
+#[test]
+fn add_and_search_need_no_chat_model() {
+    let state = workspace();
+    let server = stub(None);
+    let directory = corpus();
+    let path = directory.path().to_string_lossy().into_owned();
+
+    let added =
+        run(kennel_without_chat_model(&state, &server)
+            .args(["corpus", "add", &path, "--name", "demo"]));
+
+    assert!(
+        added.status.success(),
+        "ingest exit: {} stderr: {}",
+        added.status,
+        stderr(&added)
+    );
+    assert_eq!(
+        stdout(&added),
+        "demo: 3 documents, 3 chunks (size=800 overlap=100)\n"
+    );
+
+    let searched = run(kennel_without_chat_model(&state, &server).args([
+        "search",
+        "moon perigee",
+        "--corpus",
+        "demo",
+    ]));
+
+    assert!(
+        searched.status.success(),
+        "search exit: {} stderr: {}",
+        searched.status,
+        stderr(&searched)
+    );
+    assert_eq!(
+        stdout(&searched),
+        "0.99  perigee.txt#1  The Moon's perigee is 356,500 km.\n\
+         0.80  orbit.txt#1    The Moon orbits Earth.\n"
+    );
+    assert_eq!(stderr(&searched), "");
+}
+
+/// A usage error exits 2 with the usage line and touches neither the state file
+/// nor the provider.
+#[test]
+fn usage_errors_exit_2_with_the_usage_line() {
+    let state = workspace();
+    let server = stub(None);
+
+    let cases: [&[&str]; 8] = [
+        &["search", "--corpus", "demo"],
+        &["search", "moon"],
+        &["search", "moon", "--corpus", "demo", "--k", "0"],
+        &["search", "moon", "--corpus", "demo", "--k", "many"],
+        &["search", "moon", "--corpus", "demo", "--min-score", "1.5"],
+        &["search", "moon", "--corpus", "demo", "--min-score", "high"],
+        &["search", "moon", "--corpus", "demo", "--bogus"],
+        &["search", "moon", "--corpus", ""],
+    ];
+
+    for args in cases {
+        let output = run(kennel(&state, &server).args(args));
+
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?} exit: {}",
+            output.status
+        );
+        assert!(output.stdout.is_empty(), "{args:?} stdout is not empty");
+
+        let stderr = stderr(&output);
+        assert_eq!(stderr.lines().count(), 1, "{args:?} stderr: {stderr:?}");
+        assert!(
+            stderr.starts_with("Usage: kennel"),
+            "{args:?} stderr: {stderr:?}"
+        );
+    }
+
+    assert!(!state_file(&state).exists(), "a usage error wrote state");
+}
+
+/// The query is embedded with the model the corpus was stored with, not with the
+/// configured default, so a corpus ingested before the default changed still
+/// answers. The request assertion is the whole test: the stub only matches a body
+/// naming `custom-model` and the stored query.
+#[test]
+fn search_uses_the_model_stored_on_the_knowledge_base() {
+    let state = workspace();
+    let directory = corpus();
+    let path = directory.path().to_string_lossy().into_owned();
+    let add_server = stub(None);
+
+    let added = run(kennel(&state, &add_server).args([
+        "corpus",
+        "add",
+        &path,
+        "--name",
+        "demo",
+        "--embedding-model",
+        "custom-model",
+    ]));
+    assert!(added.status.success(), "exit: {}", added.status);
+
+    let mut server = mockito::Server::new();
+    let mock = server
+        .mock("POST", "/embeddings")
+        .match_body(Matcher::Json(json!({
+            "model": "custom-model",
+            "input": ["moon perigee"],
+        })))
+        .with_status(200)
+        .with_body(r#"{"data":[{"index":0,"embedding":[1.0,0.0,0.0]}]}"#)
+        .expect(1)
+        .create();
+
+    let searched =
+        run(kennel(&state, &server).args(["search", "moon perigee", "--corpus", "demo"]));
+
+    mock.assert();
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(
+        stdout(&searched),
+        "0.99  perigee.txt#1  The Moon's perigee is 356,500 km.\n\
+         0.80  orbit.txt#1    The Moon orbits Earth.\n"
+    );
+}

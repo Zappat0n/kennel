@@ -5,7 +5,7 @@ pub mod config;
 pub mod context;
 pub mod llm;
 pub mod mcp;
-/// Retrieval: ingest, chunk and store the corpus.
+/// Retrieval: ingest, chunk, embed, store and search the corpus.
 ///
 /// Ingest extracts each document whole and, for a PDF, swaps the process-wide
 /// panic hook around `catch_unwind`, so callers must not ingest from two threads

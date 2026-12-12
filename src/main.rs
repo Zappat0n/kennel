@@ -9,7 +9,7 @@ use kennel::config::{self, Overrides};
 use kennel::context::{ContentItem, Event, ExecutionContext, MessageRole, ToolStatus};
 use kennel::llm::{Chat, LlmClient};
 use kennel::mcp;
-use kennel::rag::{self, ChunkConfig, Listing};
+use kennel::rag::{self, ChunkConfig, Hit, Listing};
 use kennel::registry::ToolRegistry;
 use kennel::replay::ReplayClient;
 use kennel::request::LlmRequest;
@@ -62,9 +62,18 @@ enum Command {
         path: String,
         name: String,
         config: ChunkConfig,
+        /// `--embedding-model`, the only flag that overrides the config's
+        /// embedding model.
+        embedding_model: Option<String>,
     },
     CorpusList,
     CorpusRemove(String),
+    Search {
+        query: String,
+        corpus: String,
+        k: usize,
+        min_score: f32,
+    },
 }
 
 /// The MCP server one run is given. `name` defaults to the command's derived
@@ -164,9 +173,20 @@ fn main() -> ExitCode {
         Command::ToolsList => tools_list(),
         Command::McpList { command, name } => mcp_list(&command, name.as_deref()),
         Command::ContextShow(path) => context_show(&path),
-        Command::CorpusAdd { path, name, config } => corpus_add(&path, &name, config),
+        Command::CorpusAdd {
+            path,
+            name,
+            config,
+            embedding_model,
+        } => corpus_add(&path, &name, config, embedding_model),
         Command::CorpusList => corpus_list(),
         Command::CorpusRemove(name) => corpus_remove(&name),
+        Command::Search {
+            query,
+            corpus,
+            k,
+            min_score,
+        } => search(&query, &corpus, k, min_score),
     }
 }
 
@@ -184,6 +204,7 @@ fn parse(args: impl Iterator<Item = String>) -> Command {
         Some("mcp") => parse_mcp(&args[1..]),
         Some("context") => parse_context(&args[1..]),
         Some("corpus") => parse_corpus(&args[1..]),
+        Some("search") => parse_search(&args[1..]),
         _ => Command::Usage,
     }
 }
@@ -460,9 +481,11 @@ fn parse_corpus(args: &[String]) -> Command {
 /// validated here so `--size 0` or an overlap that is not smaller than the size
 /// is a usage error before the state file is touched. An empty name is refused
 /// for the same reason: it would be a knowledge base nothing can cite.
+/// `--embedding-model` is the only flag that reaches the embedding model.
 fn parse_corpus_add(args: &[String]) -> Command {
     let mut path: Option<String> = None;
     let mut name: Option<String> = None;
+    let mut embedding_model: Option<String> = None;
     let mut size = rag::DEFAULT_SIZE;
     let mut overlap = rag::DEFAULT_OVERLAP;
     let mut rest = args.iter();
@@ -471,6 +494,10 @@ fn parse_corpus_add(args: &[String]) -> Command {
         match arg.as_str() {
             "--name" => match rest.next() {
                 Some(value) => name = Some(value.clone()),
+                None => return Command::Usage,
+            },
+            "--embedding-model" => match rest.next() {
+                Some(value) => embedding_model = Some(value.clone()),
                 None => return Command::Usage,
             },
             "--size" => match rest.next().and_then(|value| value.parse::<u32>().ok()) {
@@ -499,7 +526,66 @@ fn parse_corpus_add(args: &[String]) -> Command {
         return Command::Usage;
     };
 
-    Command::CorpusAdd { path, name, config }
+    Command::CorpusAdd {
+        path,
+        name,
+        config,
+        embedding_model,
+    }
+}
+
+/// `search "<query>" --corpus <name> [--k N] [--min-score F]`.
+///
+/// The query is every non-flag word, so an unquoted query works as well as a
+/// quoted one and flags may sit on either side of it, matching `ask`. `--corpus`
+/// is required because there is no default corpus. `--k` is a positive integer
+/// and `--min-score` a float in `0.0..=1.0`: a bad value is a usage error before
+/// the state file or the provider is touched, and an empty query is refused
+/// rather than embedded. A blank `--corpus` value is refused for the same reason
+/// `corpus add` refuses a blank `--name`: it would be a knowledge base nothing can
+/// cite.
+fn parse_search(args: &[String]) -> Command {
+    let mut words: Vec<&str> = Vec::new();
+    let mut corpus: Option<String> = None;
+    let mut k = rag::DEFAULT_K;
+    let mut min_score = rag::DEFAULT_MIN_SCORE;
+    let mut rest = args.iter();
+
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--corpus" => match rest.next() {
+                Some(value) => corpus = Some(value.clone()),
+                None => return Command::Usage,
+            },
+            "--k" => match rest.next().and_then(|value| value.parse::<usize>().ok()) {
+                Some(value) if value > 0 => k = value,
+                _ => return Command::Usage,
+            },
+            "--min-score" => match rest.next().and_then(|value| value.parse::<f32>().ok()) {
+                Some(value) if (0.0..=1.0).contains(&value) => min_score = value,
+                _ => return Command::Usage,
+            },
+            other if other.starts_with('-') => return Command::Usage,
+            other => words.push(other),
+        }
+    }
+
+    let Some(corpus) = corpus.filter(|corpus| !corpus.trim().is_empty()) else {
+        return Command::Usage;
+    };
+
+    let query = words.join(" ");
+
+    if query.trim().is_empty() {
+        return Command::Usage;
+    }
+
+    Command::Search {
+        query,
+        corpus,
+        k,
+        min_score,
+    }
 }
 
 /// The run id a fresh context carries. One process is one run, so a v4 UUID is
@@ -652,18 +738,43 @@ fn context_show(path: &str) -> ExitCode {
 /// `corpus add <dir|file> --name <kb>`: one line reporting what this run
 /// ingested. The counts are the run's, not the corpus's total, so re-adding an
 /// unchanged directory prints the same line and replaces the same chunks.
-fn corpus_add(path: &str, name: &str, config: ChunkConfig) -> ExitCode {
+///
+/// Ingesting now needs the provider: every chunk is embedded, so a missing key or
+/// base URL is a config error (exit 2) before the state file is opened, and a
+/// provider failure is one `error:` line and exit 1 with the corpus unchanged.
+/// `--embedding-model` is the flag that overrides the resolved model; the printed
+/// line stays the shape it had before embeddings existed.
+fn corpus_add(
+    path: &str,
+    name: &str,
+    chunk: ChunkConfig,
+    embedding_model: Option<String>,
+) -> ExitCode {
+    let overrides = Overrides {
+        embedding_model,
+        ..Overrides::default()
+    };
+    let config = match config::resolve_embeddings(overrides) {
+        Ok(config) => config,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(2)),
+    };
+
+    let embedder = match rag::Embedder::new(&config) {
+        Ok(embedder) => embedder,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
     let connection = match state::open() {
         Ok(connection) => connection,
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     };
 
-    match rag::add(&connection, Path::new(path), name, config) {
+    match rag::add(&connection, &embedder, Path::new(path), name, chunk) {
         Ok(ingest) => emit(
             io::stdout(),
             &format!(
                 "{name}: {} documents, {} chunks (size={} overlap={})",
-                ingest.documents, ingest.chunks, config.size, config.overlap
+                ingest.documents, ingest.chunks, chunk.size, chunk.overlap
             ),
             ExitCode::SUCCESS,
         ),
@@ -795,6 +906,125 @@ fn corpus_remove(name: &str) -> ExitCode {
         ),
         Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     }
+}
+
+/// `search "<query>" --corpus <name>`: the top-k chunks of one knowledge base by
+/// cosine, one line each. The query is embedded with the model the corpus was
+/// ingested with, so the config's default only matters for a corpus that has
+/// none yet.
+///
+/// The checks are ordered by what each one needs, so a command that answers from
+/// the state file alone never asks for a key. A state file that is not there and a
+/// name that is not in it are answered first, matching `corpus remove` and
+/// creating nothing; a corpus ingested before embeddings existed has no model to
+/// embed the query with, so it answers no hits without resolving the config or
+/// touching the network. Only a corpus with a model resolves the config (a
+/// missing key or base URL is exit 2, like `ask`) and embeds the query. No hits is
+/// a successful answer that prints nothing at all.
+fn search(query: &str, name: &str, k: usize, min_score: f32) -> ExitCode {
+    let path = match state::path() {
+        Ok(path) => path,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    match std::fs::metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return missing_knowledge_base(name);
+        }
+        Err(error) => {
+            return emit(
+                io::stderr(),
+                &format!("error: cannot read {}: {error}", path.display()),
+                ExitCode::from(1),
+            );
+        }
+    }
+
+    let connection = match state::open() {
+        Ok(connection) => connection,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    let target = match rag::embedding_target(&connection, name) {
+        Ok(Some(target)) => target,
+        Ok(None) => return missing_knowledge_base(name),
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    // A corpus from before T-v04-02 was never embedded: there is no model to embed
+    // the query with and no vector to compare, so the answer is no hits. Reading
+    // the config first would make a no-key machine fail on a question the corpus
+    // already answers.
+    if target.model.is_none() {
+        return ExitCode::SUCCESS;
+    }
+
+    let config = match config::resolve_embeddings(Overrides::default()) {
+        Ok(config) => config,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(2)),
+    };
+
+    let embedder = match rag::Embedder::new(&config) {
+        Ok(embedder) => embedder,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    let hits = match rag::search(&connection, &embedder, name, query, k, min_score) {
+        Ok(hits) => hits,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    let rendered = render_hits(&hits);
+
+    if rendered.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+
+    emit(io::stdout(), &rendered, ExitCode::SUCCESS)
+}
+
+/// The one answer for a name the state file does not hold, shared by the "no state
+/// file" and "no such knowledge base" paths so both read as `corpus remove`.
+fn missing_knowledge_base(name: &str) -> ExitCode {
+    let missing = rag::RagError::MissingKnowledgeBase {
+        name: name.to_owned(),
+    };
+
+    emit(
+        io::stderr(),
+        &format!("error: {missing}"),
+        ExitCode::from(1),
+    )
+}
+
+/// One line per hit: the score to two decimals, the citation padded to the
+/// widest one in characters, then the snippet. An empty slice renders nothing, so
+/// a query with no hit prints no line rather than a blank one.
+fn render_hits(hits: &[Hit]) -> String {
+    let width = hits
+        .iter()
+        .map(|hit| citation(hit).chars().count())
+        .max()
+        .unwrap_or(0);
+
+    let lines: Vec<String> = hits
+        .iter()
+        .map(|hit| {
+            format!(
+                "{:.2}  {:<width$}  {}",
+                hit.score,
+                citation(hit),
+                hit.snippet
+            )
+        })
+        .collect();
+
+    lines.join("\n")
+}
+
+fn citation(hit: &Hit) -> String {
+    format!("{}#{}", hit.document, hit.ordinal)
 }
 
 fn config_check(overrides: Overrides) -> ExitCode {
@@ -1131,5 +1361,63 @@ mod tests {
     #[test]
     fn render_listings_of_an_empty_slice_is_empty() {
         assert_eq!(render_listings(&[]), "");
+    }
+
+    fn hit(score: f32, document: &str, ordinal: i64, snippet: &str) -> Hit {
+        Hit {
+            score,
+            document: document.to_owned(),
+            ordinal,
+            snippet: snippet.to_owned(),
+        }
+    }
+
+    /// The citation column is padded to its widest cell, so a short citation
+    /// lines its snippet up with a long one, and the order given is kept.
+    #[test]
+    fn render_hits_aligns_citations_of_different_widths() {
+        let hits = vec![
+            hit(0.9, "moon.md", 2, "The perigee is 356,500 km"),
+            hit(0.42, "planets.csv", 20, "Mars is the fourth planet"),
+        ];
+
+        assert_eq!(
+            render_hits(&hits),
+            "0.90  moon.md#2       The perigee is 356,500 km\n\
+             0.42  planets.csv#20  Mars is the fourth planet"
+        );
+    }
+
+    /// Padding is counted in characters, so a multi-byte document name still
+    /// lines the snippets up.
+    #[test]
+    fn render_hits_aligns_multi_byte_documents() {
+        let hits = vec![
+            hit(1.0, "mémoire.md", 1, "premier"),
+            hit(0.5, "notes.md", 1, "second"),
+        ];
+
+        assert_eq!(
+            render_hits(&hits),
+            "1.00  mémoire.md#1  premier\n\
+             0.50  notes.md#1    second"
+        );
+    }
+
+    /// The snippet arrives already collapsed and truncated by the search layer,
+    /// so the renderer only places it.
+    #[test]
+    fn render_hits_prints_an_already_truncated_snippet_verbatim() {
+        let hits = vec![hit(0.83, "moon.md", 1, "The Moon orbits Earth…")];
+
+        assert_eq!(
+            render_hits(&hits),
+            "0.83  moon.md#1  The Moon orbits Earth…"
+        );
+    }
+
+    #[test]
+    fn render_hits_of_an_empty_slice_is_empty() {
+        assert_eq!(render_hits(&[]), "");
     }
 }
