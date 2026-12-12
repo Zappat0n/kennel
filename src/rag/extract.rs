@@ -30,6 +30,9 @@ pub fn is_supported(path: &Path) -> bool {
 }
 
 /// Reads one document's text, or says why it cannot.
+///
+/// PDF extraction swaps the process-wide panic hook around `catch_unwind`, so
+/// callers must not extract from two threads at once.
 pub fn extract(path: &Path) -> Result<String, RagError> {
     match extension(path).as_deref() {
         Some(PDF_EXTENSION) => extract_pdf(path),
@@ -62,8 +65,8 @@ fn extract_text(path: &Path) -> Result<String, RagError> {
 /// `pdf-extract` is pure Rust and needs no native library, but it parses
 /// arbitrary bytes, and a hostile or broken file must be a typed error rather
 /// than a dropped process. The default hook is silenced for the duration so the
-/// CLI still prints exactly one `error:` line; the hook is process-global, and
-/// the CLI extracts on its main thread only.
+/// CLI still prints exactly one `error:` line; the hook is process-global, which
+/// is why single-threaded use is part of [`extract`]'s contract.
 fn extract_pdf(path: &Path) -> Result<String, RagError> {
     let bytes = fs::read(path).map_err(|source| RagError::Read {
         path: path.to_owned(),

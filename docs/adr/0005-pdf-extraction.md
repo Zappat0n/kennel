@@ -23,6 +23,8 @@ Use the **`pdf-extract` crate, version 0.12**, as the only PDF path, in `src/rag
 
 Text, markdown, CSV and JSON take no extractor: they are read as bytes and decoded as UTF-8, and invalid UTF-8 is a named error carrying the path.
 
+The ingest reads each supported file whole and holds every extracted text for the whole run in memory, because extraction is all-or-nothing: a failed extraction writes nothing. Peak memory is therefore O(corpus), and there is no per-file byte cap at v0.4.
+
 ## Measured facts
 
 Measured on 2026-12-11 on the development machine, against the committed fixtures in `tests/fixtures/pdf/`:

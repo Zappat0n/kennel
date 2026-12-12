@@ -69,6 +69,16 @@ fn connect(state: &TempDir) -> Connection {
     Connection::open(state_file(state)).expect("the state file opens")
 }
 
+fn created_at(connection: &Connection, name: &str) -> String {
+    connection
+        .query_row(
+            "SELECT created_at FROM knowledge_bases WHERE name = ?1",
+            rusqlite::params![name],
+            |row| row.get(0),
+        )
+        .expect("the knowledge base row exists")
+}
+
 fn count(connection: &Connection, table: &str) -> i64 {
     connection
         .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -176,6 +186,74 @@ fn list_of_an_untouched_state_prints_nothing_and_creates_no_file() {
         !state_file(&state).exists(),
         "list created a state file it did not need"
     );
+}
+
+/// `remove` shares `list`'s policy: a name that cannot exist is an error, and
+/// the state file is not created just to report it.
+#[test]
+fn remove_of_a_missing_knowledge_base_creates_no_state_file() {
+    let state = workspace();
+
+    let removed = remove(&state, "ghost");
+
+    assert_eq!(removed.status.code(), Some(1), "exit: {}", removed.status);
+    assert!(
+        stdout(&removed).is_empty(),
+        "stdout: {:?}",
+        stdout(&removed)
+    );
+    assert_eq!(
+        stderr(&removed),
+        "error: knowledge base 'ghost' does not exist\n"
+    );
+    assert!(
+        !state_file(&state).exists(),
+        "remove created a state file it did not need"
+    );
+}
+
+/// Re-adding a knowledge base points it at the new root and does not prune: a
+/// document the directory does not contain is added alongside its documents,
+/// survives a re-scan of the directory, and the creation time stays the row's,
+/// not the run's.
+#[test]
+fn re_adding_a_knowledge_base_points_it_at_the_new_root_without_pruning() {
+    let state = workspace();
+
+    assert!(add(&state, FIXTURE_CORPUS, "demo").status.success());
+    let first_created_at = created_at(&connect(&state), "demo");
+
+    // `text.pdf` is not in the directory, so it is a fourth document rather
+    // than a replacement of one; the directory's three keep their chunks.
+    assert!(
+        add(&state, "tests/fixtures/pdf/text.pdf", "demo")
+            .status
+            .success()
+    );
+
+    assert_eq!(
+        stdout(&list(&state)),
+        "demo  tests/fixtures/pdf/text.pdf  4 documents  42 chunks\n"
+    );
+
+    let connection = connect(&state);
+    assert_eq!(count(&connection, "documents"), 4);
+    assert_eq!(count(&connection, "chunks"), 42);
+    drop(connection);
+
+    // A whole second has to pass for an unchanged timestamp to mean anything.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(add(&state, FIXTURE_CORPUS, "demo").status.success());
+
+    assert_eq!(
+        stdout(&list(&state)),
+        "demo  tests/fixtures/corpus  4 documents  42 chunks\n"
+    );
+
+    let connection = connect(&state);
+    assert_eq!(count(&connection, "documents"), 4);
+    assert_eq!(count(&connection, "chunks"), 42);
+    assert_eq!(created_at(&connection, "demo"), first_created_at);
 }
 
 /// The two sentences later proofs cite must be in the chunks they cite
@@ -344,6 +422,7 @@ fn an_empty_text_file_is_one_document_with_no_chunks() {
     assert_eq!(count(&connection, "chunks"), 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_directory_walk_is_recursive_reads_file_links_and_skips_directories() {
     let state = workspace();

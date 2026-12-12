@@ -36,6 +36,13 @@ pub struct Ingest {
     pub chunks: usize,
 }
 
+/// What one `corpus remove` deleted, as it stood just before the cascade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Removal {
+    pub documents: i64,
+    pub chunks: i64,
+}
+
 #[derive(Debug)]
 pub enum RagError {
     Read {
@@ -129,6 +136,10 @@ impl From<rusqlite::Error> for RagError {
 /// aborts the add, and the corpus is left as it was. Then one transaction writes
 /// the knowledge base row, each document row and each cleaned-and-reinserted
 /// chunk, so a failed insert cannot leave a half-ingested document.
+///
+/// PDF extraction swaps the process-wide panic hook around `catch_unwind`, so
+/// callers must not ingest from two threads at once; see
+/// [`extract::extract`]'s contract.
 pub fn add(
     connection: &Connection,
     target: &Path,
@@ -194,8 +205,8 @@ pub fn list(connection: &Connection) -> Result<Vec<Listing>, RagError> {
 
 /// Deletes a knowledge base and returns its document and chunk counts as they
 /// were just before the cascade.
-pub fn remove(connection: &Connection, name: &str) -> Result<(i64, i64), RagError> {
-    let counts = store::counts(connection, name)?;
+pub fn remove(connection: &Connection, name: &str) -> Result<Removal, RagError> {
+    let (documents, chunks) = store::counts(connection, name)?;
 
     if !store::remove(connection, name)? {
         return Err(RagError::MissingKnowledgeBase {
@@ -203,7 +214,7 @@ pub fn remove(connection: &Connection, name: &str) -> Result<(i64, i64), RagErro
         });
     }
 
-    Ok(counts)
+    Ok(Removal { documents, chunks })
 }
 
 /// Reads and extracts every supported file under `root`, returning each

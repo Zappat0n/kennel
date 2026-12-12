@@ -702,13 +702,22 @@ fn corpus_list() -> ExitCode {
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     };
 
-    if listings.is_empty() {
+    let rendered = render_listings(&listings);
+
+    if rendered.is_empty() {
         return ExitCode::SUCCESS;
     }
 
-    let name_width = max_width(&listings, |listing| Cow::Borrowed(listing.name.as_str()));
-    let root_width = max_width(&listings, |listing| Cow::Borrowed(listing.root.as_str()));
-    let documents_width = max_width(&listings, |listing| {
+    emit(io::stdout(), &rendered, ExitCode::SUCCESS)
+}
+
+/// One aligned line per knowledge base, in the order given. The columns are
+/// padded in characters rather than bytes, so the rows line up whatever the
+/// names contain; an empty slice renders nothing.
+fn render_listings(listings: &[Listing]) -> String {
+    let name_width = max_width(listings, |listing| Cow::Borrowed(listing.name.as_str()));
+    let root_width = max_width(listings, |listing| Cow::Borrowed(listing.root.as_str()));
+    let documents_width = max_width(listings, |listing| {
         Cow::Owned(format!("{} documents", listing.documents))
     });
 
@@ -724,7 +733,7 @@ fn corpus_list() -> ExitCode {
         })
         .collect();
 
-    emit(io::stdout(), &lines.join("\n"), ExitCode::SUCCESS)
+    lines.join("\n")
 }
 
 /// The widest cell in a column, in characters rather than bytes, so the padding
@@ -739,17 +748,49 @@ fn max_width<'a>(listings: &'a [Listing], project: impl Fn(&'a Listing) -> Cow<'
 
 /// `corpus remove <name>`: deletes the knowledge base, its documents and their
 /// chunks in one cascade and reports what went with it. A name that is not
-/// there is an error, not a silent success.
+/// there is an error, not a silent success — and, like `corpus list`, a state
+/// file that does not exist yet is read only when it is there, so the command
+/// never creates one just to report that nothing exists.
 fn corpus_remove(name: &str) -> ExitCode {
+    let path = match state::path() {
+        Ok(path) => path,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    match std::fs::metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let missing = rag::RagError::MissingKnowledgeBase {
+                name: name.to_owned(),
+            };
+
+            return emit(
+                io::stderr(),
+                &format!("error: {missing}"),
+                ExitCode::from(1),
+            );
+        }
+        Err(error) => {
+            return emit(
+                io::stderr(),
+                &format!("error: cannot read {}: {error}", path.display()),
+                ExitCode::from(1),
+            );
+        }
+    }
+
     let connection = match state::open() {
         Ok(connection) => connection,
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     };
 
     match rag::remove(&connection, name) {
-        Ok((documents, chunks)) => emit(
+        Ok(removal) => emit(
             io::stdout(),
-            &format!("removed {name} ({documents} documents, {chunks} chunks)"),
+            &format!(
+                "removed {name} ({} documents, {} chunks)",
+                removal.documents, removal.chunks
+            ),
             ExitCode::SUCCESS,
         ),
         Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
@@ -1040,4 +1081,55 @@ fn emit(mut stream: impl Write, line: &str, code: ExitCode) -> ExitCode {
     }
 
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listing(name: &str, root: &str, documents: i64, chunks: i64) -> Listing {
+        Listing {
+            name: name.to_owned(),
+            root: root.to_owned(),
+            documents,
+            chunks,
+        }
+    }
+
+    /// The documents column is padded to its widest cell, so a one-digit count
+    /// lines up with a three-digit one.
+    #[test]
+    fn render_listings_aligns_document_counts_of_different_widths() {
+        let listings = vec![
+            listing("alpha", "corpus", 1, 2),
+            listing("beta", "corpus/more", 123, 4),
+        ];
+
+        assert_eq!(
+            render_listings(&listings),
+            "alpha  corpus       1 documents    2 chunks\n\
+             beta   corpus/more  123 documents  4 chunks"
+        );
+    }
+
+    /// Padding is counted in characters, so a multi-byte name and root still
+    /// line the columns up.
+    #[test]
+    fn render_listings_aligns_multi_byte_names_and_roots() {
+        let listings = vec![
+            listing("münchen", "資料", 1, 5),
+            listing("oslo", "data", 1, 7),
+        ];
+
+        assert_eq!(
+            render_listings(&listings),
+            "münchen  資料    1 documents  5 chunks\n\
+             oslo     data  1 documents  7 chunks"
+        );
+    }
+
+    #[test]
+    fn render_listings_of_an_empty_slice_is_empty() {
+        assert_eq!(render_listings(&[]), "");
+    }
 }
