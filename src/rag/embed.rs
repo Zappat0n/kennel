@@ -186,7 +186,8 @@ impl Embedder {
 /// request's count or the offending index so the message says what was expected. A
 /// vector's `index` is sorted on because the provider may answer out of order, and
 /// an index that does not cover `0..n` is a shape failure rather than a silently
-/// rotated result.
+/// rotated result. A repeated index is reported as that duplicate, not as the
+/// input its repetition leaves uncovered.
 ///
 /// One model produces one length, so a ragged answer is refused here: the corpus
 /// pins a single `dimensions` from the first vector, and every row of another
@@ -212,7 +213,20 @@ fn parse(body: &str, expected: usize) -> Result<Vec<Vec<f32>>, RagError> {
     let mut vectors = Vec::with_capacity(expected);
     let mut length: Option<usize> = None;
 
+    let mut previous: Option<usize> = None;
+
     for (position, entry) in data.into_iter().enumerate() {
+        if previous == Some(entry.index) {
+            return Err(RagError::EmbeddingShape {
+                message: format!(
+                    "input {} appears more than once in the response",
+                    entry.index
+                ),
+            });
+        }
+
+        previous = Some(entry.index);
+
         if entry.index != position {
             return Err(RagError::EmbeddingShape {
                 message: format!("the response has no vector for input {position}"),
@@ -432,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_index_is_a_shape_error() {
+    fn a_repeated_index_is_a_shape_error_naming_the_duplicate() {
         let mut server = Server::new();
         server
             .mock("POST", "/embeddings")
@@ -444,7 +458,12 @@ mod tests {
             .embed(&texts(2))
             .expect_err("a repeated index must fail");
 
-        assert!(matches!(error, RagError::EmbeddingShape { .. }));
+        match error {
+            RagError::EmbeddingShape { message } => {
+                assert_eq!(message, "input 0 appears more than once in the response");
+            }
+            other => panic!("expected a shape error, got {other:?}"),
+        }
     }
 
     /// One model produces one length. A ragged answer must be refused with the

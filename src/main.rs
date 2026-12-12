@@ -755,14 +755,9 @@ fn corpus_add(
         embedding_model,
         ..Overrides::default()
     };
-    let config = match config::resolve_embeddings(overrides) {
-        Ok(config) => config,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(2)),
-    };
-
-    let embedder = match rag::Embedder::new(&config) {
+    let embedder = match embedder_for(overrides) {
         Ok(embedder) => embedder,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+        Err(code) => return code,
     };
 
     // The target is stat'd before the state file is opened: a path that cannot be
@@ -829,6 +824,34 @@ fn open_state_if_present() -> Result<Option<Connection>, ExitCode> {
 
     match state::open() {
         Ok(connection) => Ok(Some(connection)),
+        Err(error) => Err(emit(
+            io::stderr(),
+            &format!("error: {error}"),
+            ExitCode::from(1),
+        )),
+    }
+}
+
+/// Resolves the embedding provider for the two commands that need one.
+///
+/// `Ok` carries a client ready to embed; a config failure is exit 2 and a client
+/// that cannot be built is exit 1, and each has already been printed. `corpus add`
+/// and `search` share this prologue so the exit-code policy has one home — and
+/// neither caller re-decides which failure gets which code.
+fn embedder_for(overrides: Overrides) -> Result<rag::Embedder, ExitCode> {
+    let config = match config::resolve_embeddings(overrides) {
+        Ok(config) => config,
+        Err(error) => {
+            return Err(emit(
+                io::stderr(),
+                &format!("error: {error}"),
+                ExitCode::from(2),
+            ));
+        }
+    };
+
+    match rag::Embedder::new(&config) {
+        Ok(embedder) => Ok(embedder),
         Err(error) => Err(emit(
             io::stderr(),
             &format!("error: {error}"),
@@ -947,14 +970,9 @@ fn search(query: &str, name: &str, k: usize, min_score: f32) -> ExitCode {
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     }
 
-    let config = match config::resolve_embeddings(Overrides::default()) {
-        Ok(config) => config,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(2)),
-    };
-
-    let embedder = match rag::Embedder::new(&config) {
+    let embedder = match embedder_for(Overrides::default()) {
         Ok(embedder) => embedder,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+        Err(code) => return code,
     };
 
     let hits = match rag::search(&connection, &embedder, name, query, k, min_score) {
