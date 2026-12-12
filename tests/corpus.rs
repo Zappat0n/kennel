@@ -7,9 +7,16 @@
 //! about rows open that file with `rusqlite` directly: the schema is the
 //! product's contract, not something to take on trust from the code that wrote
 //! it.
+//!
+//! `corpus add` embeds every chunk (T-v04-02), so every child is pointed at one
+//! process-wide stub `/embeddings` endpoint that answers a constant vector per
+//! input. The ingest counts, the re-ingest behaviour and the errors this file
+//! asserts are unchanged by that: the stub makes no assertion about the vectors,
+//! and no test needs a real provider, a key or a network.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -19,8 +26,84 @@ const FIXTURE_CORPUS: &str = "tests/fixtures/corpus";
 const FIXTURE_PDF: &str = "tests/fixtures/pdf";
 const PROOF_LINE: &str = "demo: 3 documents, 41 chunks (size=800 overlap=100)\n";
 
+/// The v0.4-01 schema, before T-v04-02 added the embedding columns.
+const V0_4_01_SCHEMA: &str = "
+CREATE TABLE knowledge_bases (
+    name TEXT PRIMARY KEY,
+    root TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE documents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kb TEXT NOT NULL REFERENCES knowledge_bases(name) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    UNIQUE(kb, path)
+);
+CREATE TABLE chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    UNIQUE(document_id, ordinal)
+);
+";
+
+/// One stub for the whole test binary, holding its server alive.
+struct EmbeddingStub {
+    server: mockito::ServerGuard,
+    _mock: mockito::Mock,
+}
+
+static STUB: OnceLock<EmbeddingStub> = OnceLock::new();
+
+/// The constant vector every chunk and query gets. Ingest never asserts a score,
+/// so one value is enough: what matters is that the `data` list has exactly one
+/// entry per input, because the client treats anything else as a shape error.
+fn embedding_stub() -> &'static EmbeddingStub {
+    STUB.get_or_init(|| {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/embeddings")
+            .with_body_from_request(|request| {
+                let body = request
+                    .body()
+                    .expect("the stub reads the request body")
+                    .clone();
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&body).expect("the request body is JSON");
+                let inputs = parsed
+                    .get("input")
+                    .and_then(|input| input.as_array())
+                    .expect("the request carries an input list");
+
+                let data: Vec<serde_json::Value> = (0..inputs.len())
+                    .map(|index| serde_json::json!({"index": index, "embedding": [0.1, 0.2, 0.3, 0.4]}))
+                    .collect();
+
+                serde_json::to_vec(&serde_json::json!({ "data": data }))
+                    .expect("the stub body serializes")
+            })
+            .create();
+
+        EmbeddingStub {
+            server,
+            _mock: mock,
+        }
+    })
+}
+
 fn workspace() -> TempDir {
     tempfile::tempdir().expect("failed to create a temp directory")
+}
+
+/// The provider environment every child needs now that ingest embeds. The value
+/// of the key is a placeholder: the stub ignores it.
+fn provider_env(command: &mut Command) {
+    command
+        .env("KENNEL_BASE_URL", embedding_stub().server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model")
+        .env_remove("KENNEL_EMBEDDING_MODEL");
 }
 
 /// The binary, run from the repository root with an isolated state directory.
@@ -30,10 +113,8 @@ fn kennel(state: &TempDir) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kennel"));
     command
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .env("KENNEL_STATE_DIR", state.path().join("state"))
-        .env_remove("KENNEL_API_KEY")
-        .env_remove("KENNEL_BASE_URL")
-        .env_remove("KENNEL_MODEL");
+        .env("KENNEL_STATE_DIR", state.path().join("state"));
+    provider_env(&mut command);
     command
 }
 
@@ -121,6 +202,20 @@ fn chunk_text(connection: &Connection, path: &str, ordinal: i64) -> String {
             |row| row.get(0),
         )
         .expect("the chunk exists")
+}
+
+fn has_column(connection: &Connection, table: &str, column: &str) -> bool {
+    let mut statement = connection
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .expect("the pragma prepares");
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("the pragma runs");
+
+    rows.collect::<Result<Vec<String>, _>>()
+        .expect("the column names read")
+        .iter()
+        .any(|name| name == column)
 }
 
 #[test]
@@ -483,7 +578,8 @@ fn an_unsupported_single_file_is_a_named_error() {
     assert!(stderr.contains("notes.bin"), "stderr: {stderr:?}");
 
     // A failed add leaves the corpus empty; the state file itself may exist,
-    // because the command opens it before it reads the path.
+    // because the path is readable and the command opens it before `rag::add`
+    // rejects the file's type.
     assert_eq!(stdout(&list(&state)), "");
 }
 
@@ -503,6 +599,10 @@ fn a_missing_path_is_a_named_error() {
         "stderr: {stderr:?}"
     );
     assert!(stderr.contains("no-such-corpus"), "stderr: {stderr:?}");
+    assert!(
+        !state_file(&state).exists(),
+        "a path that cannot be read created a state file"
+    );
 }
 
 #[test]
@@ -678,10 +778,14 @@ fn an_unusable_state_directory_is_a_named_error() {
     let blocked = state.path().join("blocked");
     std::fs::write(&blocked, "not a directory").expect("the blocker file is written");
 
-    let output = run(Command::new(env!("CARGO_BIN_EXE_kennel"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kennel"));
+    command
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env("KENNEL_STATE_DIR", &blocked)
-        .args(["corpus", "add", FIXTURE_CORPUS, "--name", "demo"]));
+        .args(["corpus", "add", FIXTURE_CORPUS, "--name", "demo"]);
+    provider_env(&mut command);
+
+    let output = run(&mut command);
 
     assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
     assert!(stdout(&output).is_empty(), "stdout: {:?}", stdout(&output));
@@ -693,4 +797,63 @@ fn an_unusable_state_directory_is_a_named_error() {
         "stderr: {stderr:?}"
     );
     assert!(stderr.contains("blocked"), "stderr: {stderr:?}");
+}
+
+/// A state file written by v0.4-01 has no embedding column and no model. Opening
+/// it migrates the tables in place — `ALTER TABLE ADD COLUMN`, never a refusal —
+/// so the chunks it holds survive, their vectors are `NULL`, and a search over
+/// them answers nothing instead of failing (ADR 0006).
+#[test]
+fn a_v0_4_01_state_file_is_migrated_in_place() {
+    let state = workspace();
+    std::fs::create_dir_all(state.path().join("state")).expect("the state directory is created");
+
+    let connection = Connection::open(state_file(&state)).expect("the old file opens");
+    connection
+        .execute_batch(V0_4_01_SCHEMA)
+        .expect("the old schema is written");
+    connection
+        .execute_batch(
+            "INSERT INTO knowledge_bases (name, root, created_at)
+             VALUES ('old', 'docs', '2026-12-01T00:00:00Z');
+             INSERT INTO documents (kb, path) VALUES ('old', 'notes.md');
+             INSERT INTO chunks (document_id, ordinal, text)
+             VALUES (1, 1, 'text from before embeddings');",
+        )
+        .expect("the old rows are written");
+    drop(connection);
+
+    let listed = list(&state);
+
+    assert!(listed.status.success(), "exit: {}", listed.status);
+    assert_eq!(stdout(&listed), "old  docs  1 documents  1 chunks\n");
+
+    let connection = connect(&state);
+
+    assert!(has_column(&connection, "chunks", "embedding"));
+    assert!(has_column(
+        &connection,
+        "knowledge_bases",
+        "embedding_model"
+    ));
+    assert!(has_column(&connection, "knowledge_bases", "dimensions"));
+    assert_eq!(count(&connection, "chunks"), 1);
+    assert_eq!(
+        chunk_text(&connection, "notes.md", 1),
+        "text from before embeddings"
+    );
+
+    let embedding: Option<Vec<u8>> = connection
+        .query_row("SELECT embedding FROM chunks", [], |row| row.get(0))
+        .expect("the added column reads");
+    assert_eq!(embedding, None, "an old chunk cannot have a vector");
+    drop(connection);
+
+    // No stored model means nothing to embed a query with, so the answer is no
+    // hits: a successful, empty search rather than an error or a network call.
+    let searched = run(kennel(&state).args(["search", "anything", "--corpus", "old"]));
+
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(stdout(&searched), "");
+    assert_eq!(stderr(&searched), "");
 }
