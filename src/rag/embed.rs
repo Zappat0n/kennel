@@ -33,7 +33,6 @@ use crate::config::EmbeddingConfig;
 pub const BATCH_INPUT_CAP: usize = 64;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_BODY_CHARS: usize = 300;
 const USER_AGENT_VALUE: &str = concat!("kennel/", env!("CARGO_PKG_VERSION"));
 
 /// One `/embeddings` client, pointed at one model.
@@ -164,7 +163,7 @@ impl Embedder {
         if !(200..300).contains(&status) {
             return Err(RagError::EmbeddingStatus {
                 status,
-                body: summarize(&body),
+                body: crate::text::error_summary(&body),
             });
         }
 
@@ -237,21 +236,6 @@ fn parse(body: &str, expected: usize) -> Result<Vec<Vec<f32>>, RagError> {
     }
 
     Ok(vectors)
-}
-
-/// Whitespace is collapsed so a multi-line provider body stays one line, and the
-/// result is capped so an HTML error page cannot flood the terminal. Credentials
-/// are dropped before anything is printed, because the body is the provider's
-/// text and a gateway may reflect its own request. Only the "nothing at all" case
-/// is this function's own.
-fn summarize(body: &str) -> String {
-    let flat = crate::text::capped_line(&crate::text::scrub_secrets(body), MAX_BODY_CHARS);
-
-    if flat.is_empty() {
-        return "empty response body".to_owned();
-    }
-
-    flat
 }
 
 #[cfg(test)]

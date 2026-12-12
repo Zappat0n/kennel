@@ -22,7 +22,6 @@ use crate::context::{ContentItem, MessageRole};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const SESSION_HEADER: &str = "x-opencode-session";
-const MAX_BODY_CHARS: usize = 300;
 const USER_AGENT_VALUE: &str = concat!("kennel/", env!("CARGO_PKG_VERSION"));
 
 /// One id for the whole process.
@@ -368,7 +367,7 @@ pub(crate) fn parse_completion(value: Value) -> LlmResponse {
 }
 
 fn classify(status: u16, body: &str) -> ProviderError {
-    let message = summarize(body);
+    let message = crate::text::error_summary(body);
 
     match status {
         401 | 403 => ProviderError::Auth { status, message },
@@ -387,19 +386,4 @@ fn mentions_context_limit(body: &str) -> bool {
     ["context", "too long", "maximum"]
         .iter()
         .any(|needle| lower.contains(needle))
-}
-
-/// Whitespace is collapsed so a multi-line provider body stays one line, and the
-/// result is capped so an HTML error page cannot flood the terminal. Credentials
-/// are dropped before anything is printed, because the body is the provider's
-/// text and a gateway may reflect its own request. Only the "nothing at all" case
-/// is this function's own.
-fn summarize(body: &str) -> String {
-    let flat = crate::text::capped_line(&crate::text::scrub_secrets(body), MAX_BODY_CHARS);
-
-    if flat.is_empty() {
-        return "empty response body".to_owned();
-    }
-
-    flat
 }
