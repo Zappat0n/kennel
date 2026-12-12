@@ -10,7 +10,9 @@ chrono-tz = "0.10"
 dotenvy = "0.15"
 jsonschema = { version = "0.65", default-features = false }
 libc = "0.2"
+pdf-extract = "0.12"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 schemars = { version = "1", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }

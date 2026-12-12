@@ -2,7 +2,7 @@
 
 - **Status:** target design. No implementation exists; the previous tree was removed on 2026-12-10 and is being rebuilt in version order.
 - **Scope:** this file is the home for *how*. `docs/prd.md` is *what* and *why*. `docs/tasks.md` is *when* and *proof*.
-- **Decisions:** [ADR 0001](adr/0001-stack.md) stack · [ADR 0002](adr/0002-crate-boundaries.md) one binary until v0.8 · [ADR 0003](adr/0003-sqlite-only.md) SQLite only.
+- **Decisions:** [ADR 0001](adr/0001-stack.md) stack · [ADR 0002](adr/0002-crate-boundaries.md) one binary until v0.8 · [ADR 0003](adr/0003-sqlite-only.md) SQLite only · [ADR 0005](adr/0005-pdf-extraction.md) PDF extraction with `pdf-extract`.
 
 Nothing below describes code on disk. Each contract names the version that builds it. If a section and `docs/tasks.md` disagree, the task file wins.
 
@@ -20,6 +20,7 @@ One binary crate. Modules appear as the versions need them; nothing is created b
 | `context` | v0.3 | content items, events, `ExecutionContext`, fold |
 | `agent` | v0.3 | `run`/`step`/`think`/`act`, structured output |
 | `rag` | v0.4 | ingest, chunk, embed, cosine and keyword search, citations |
+| `state` | v0.4 | the CLI state file: directory resolution, pragmas, corpus schema |
 | `memory` | v0.5 | context strategies, sessions, long-term memory |
 | `planning` | v0.6 | plan and reflect tools |
 | `sandbox` | v0.7 | wasmtime, workspace, skills |
@@ -30,7 +31,7 @@ One binary crate. Modules appear as the versions need them; nothing is created b
 Direction, from the first task to v0.7:
 
 ```
-main ──▶ config, provider, tools, context, agent, rag, memory,
+main ──▶ config, provider, tools, context, agent, rag, state, memory,
          planning, sandbox, orchestrator, eval
 ```
 

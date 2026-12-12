@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -7,9 +9,11 @@ use kennel::config::{self, Overrides};
 use kennel::context::{ContentItem, Event, ExecutionContext, MessageRole, ToolStatus};
 use kennel::llm::{Chat, LlmClient};
 use kennel::mcp;
+use kennel::rag::{self, ChunkConfig, Listing};
 use kennel::registry::ToolRegistry;
 use kennel::replay::ReplayClient;
 use kennel::request::LlmRequest;
+use kennel::state;
 use kennel::tools;
 use kennel::tools::final_answer::{FinalAnswer, NAME as FINAL_ANSWER};
 use kennel::trace::Trace;
@@ -54,6 +58,13 @@ enum Command {
         name: Option<String>,
     },
     ContextShow(String),
+    CorpusAdd {
+        path: String,
+        name: String,
+        config: ChunkConfig,
+    },
+    CorpusList,
+    CorpusRemove(String),
 }
 
 /// The MCP server one run is given. `name` defaults to the command's derived
@@ -153,6 +164,9 @@ fn main() -> ExitCode {
         Command::ToolsList => tools_list(),
         Command::McpList { command, name } => mcp_list(&command, name.as_deref()),
         Command::ContextShow(path) => context_show(&path),
+        Command::CorpusAdd { path, name, config } => corpus_add(&path, &name, config),
+        Command::CorpusList => corpus_list(),
+        Command::CorpusRemove(name) => corpus_remove(&name),
     }
 }
 
@@ -169,6 +183,7 @@ fn parse(args: impl Iterator<Item = String>) -> Command {
         Some("tools") => parse_tools(&args[1..]),
         Some("mcp") => parse_mcp(&args[1..]),
         Some("context") => parse_context(&args[1..]),
+        Some("corpus") => parse_corpus(&args[1..]),
         _ => Command::Usage,
     }
 }
@@ -422,6 +437,71 @@ fn parse_context(args: &[String]) -> Command {
     }
 }
 
+/// `corpus add <dir|file> [flags]`, `corpus list` and `corpus remove <name>`.
+///
+/// The three subcommands are separate shapes: `list` takes nothing and `remove`
+/// takes exactly one name, so a stray flag is a usage error rather than
+/// something to ignore. An empty name is refused for `remove` for the same
+/// reason `add` refuses one: it would reach the state file as a knowledge base
+/// nothing can cite.
+fn parse_corpus(args: &[String]) -> Command {
+    match args {
+        [subcommand, rest @ ..] if subcommand == "add" => parse_corpus_add(rest),
+        [subcommand] if subcommand == "list" => Command::CorpusList,
+        [subcommand, name] if subcommand == "remove" && !name.trim().is_empty() => {
+            Command::CorpusRemove(name.clone())
+        }
+        _ => Command::Usage,
+    }
+}
+
+/// Flags may sit on either side of the path, matching `ask` and `tool run`;
+/// repeated flags overwrite. `--name` is required, and the chunk window is
+/// validated here so `--size 0` or an overlap that is not smaller than the size
+/// is a usage error before the state file is touched. An empty name is refused
+/// for the same reason: it would be a knowledge base nothing can cite.
+fn parse_corpus_add(args: &[String]) -> Command {
+    let mut path: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut size = rag::DEFAULT_SIZE;
+    let mut overlap = rag::DEFAULT_OVERLAP;
+    let mut rest = args.iter();
+
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--name" => match rest.next() {
+                Some(value) => name = Some(value.clone()),
+                None => return Command::Usage,
+            },
+            "--size" => match rest.next().and_then(|value| value.parse::<u32>().ok()) {
+                Some(value) if value > 0 => size = value as usize,
+                _ => return Command::Usage,
+            },
+            "--overlap" => match rest.next().and_then(|value| value.parse::<u32>().ok()) {
+                Some(value) => overlap = value as usize,
+                None => return Command::Usage,
+            },
+            other if other.starts_with('-') => return Command::Usage,
+            other if path.is_none() => path = Some(other.to_owned()),
+            _ => return Command::Usage,
+        }
+    }
+
+    let (Some(path), Some(name)) = (path, name) else {
+        return Command::Usage;
+    };
+
+    if name.trim().is_empty() {
+        return Command::Usage;
+    }
+
+    let Ok(config) = ChunkConfig::new(size, overlap) else {
+        return Command::Usage;
+    };
+
+    Command::CorpusAdd { path, name, config }
+}
+
 /// The run id a fresh context carries. One process is one run, so a v4 UUID is
 /// enough; the v0.8 store allocates its own ids (T-v08-04).
 fn new_run_id() -> String {
@@ -567,6 +647,154 @@ fn context_show(path: &str) -> ExitCode {
     lines.extend(context.events().iter().flat_map(Event::lines));
 
     emit(io::stdout(), &lines.join("\n"), ExitCode::SUCCESS)
+}
+
+/// `corpus add <dir|file> --name <kb>`: one line reporting what this run
+/// ingested. The counts are the run's, not the corpus's total, so re-adding an
+/// unchanged directory prints the same line and replaces the same chunks.
+fn corpus_add(path: &str, name: &str, config: ChunkConfig) -> ExitCode {
+    let connection = match state::open() {
+        Ok(connection) => connection,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    match rag::add(&connection, Path::new(path), name, config) {
+        Ok(ingest) => emit(
+            io::stdout(),
+            &format!(
+                "{name}: {} documents, {} chunks (size={} overlap={})",
+                ingest.documents, ingest.chunks, config.size, config.overlap
+            ),
+            ExitCode::SUCCESS,
+        ),
+        Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    }
+}
+
+/// `corpus list`: one aligned line per knowledge base, sorted by name. A state
+/// file that does not exist yet is an empty corpus, so this reads it only when
+/// it is there and never creates one to report that nothing exists.
+fn corpus_list() -> ExitCode {
+    let path = match state::path() {
+        Ok(path) => path,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    match std::fs::metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return ExitCode::SUCCESS,
+        Err(error) => {
+            return emit(
+                io::stderr(),
+                &format!("error: cannot read {}: {error}", path.display()),
+                ExitCode::from(1),
+            );
+        }
+    }
+
+    let connection = match state::open() {
+        Ok(connection) => connection,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    let listings = match rag::list(&connection) {
+        Ok(listings) => listings,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    let rendered = render_listings(&listings);
+
+    if rendered.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+
+    emit(io::stdout(), &rendered, ExitCode::SUCCESS)
+}
+
+/// One aligned line per knowledge base, in the order given. The columns are
+/// padded in characters rather than bytes, so the rows line up whatever the
+/// names contain; an empty slice renders nothing.
+fn render_listings(listings: &[Listing]) -> String {
+    let name_width = max_width(listings, |listing| Cow::Borrowed(listing.name.as_str()));
+    let root_width = max_width(listings, |listing| Cow::Borrowed(listing.root.as_str()));
+    let documents_width = max_width(listings, |listing| {
+        Cow::Owned(format!("{} documents", listing.documents))
+    });
+
+    let lines: Vec<String> = listings
+        .iter()
+        .map(|listing| {
+            let documents = format!("{} documents", listing.documents);
+
+            format!(
+                "{:<name_width$}  {:<root_width$}  {documents:<documents_width$}  {} chunks",
+                listing.name, listing.root, listing.chunks
+            )
+        })
+        .collect();
+
+    lines.join("\n")
+}
+
+/// The widest cell in a column, in characters rather than bytes, so the padding
+/// the rows use lines up whatever the names contain.
+fn max_width<'a>(listings: &'a [Listing], project: impl Fn(&'a Listing) -> Cow<'a, str>) -> usize {
+    listings
+        .iter()
+        .map(|listing| project(listing).chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// `corpus remove <name>`: deletes the knowledge base, its documents and their
+/// chunks in one cascade and reports what went with it. A name that is not
+/// there is an error, not a silent success — and, like `corpus list`, a state
+/// file that does not exist yet is read only when it is there, so the command
+/// never creates one just to report that nothing exists.
+fn corpus_remove(name: &str) -> ExitCode {
+    let path = match state::path() {
+        Ok(path) => path,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    match std::fs::metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let missing = rag::RagError::MissingKnowledgeBase {
+                name: name.to_owned(),
+            };
+
+            return emit(
+                io::stderr(),
+                &format!("error: {missing}"),
+                ExitCode::from(1),
+            );
+        }
+        Err(error) => {
+            return emit(
+                io::stderr(),
+                &format!("error: cannot read {}: {error}", path.display()),
+                ExitCode::from(1),
+            );
+        }
+    }
+
+    let connection = match state::open() {
+        Ok(connection) => connection,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    match rag::remove(&connection, name) {
+        Ok(removal) => emit(
+            io::stdout(),
+            &format!(
+                "removed {name} ({} documents, {} chunks)",
+                removal.documents, removal.chunks
+            ),
+            ExitCode::SUCCESS,
+        ),
+        Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    }
 }
 
 fn config_check(overrides: Overrides) -> ExitCode {
@@ -853,4 +1081,55 @@ fn emit(mut stream: impl Write, line: &str, code: ExitCode) -> ExitCode {
     }
 
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listing(name: &str, root: &str, documents: i64, chunks: i64) -> Listing {
+        Listing {
+            name: name.to_owned(),
+            root: root.to_owned(),
+            documents,
+            chunks,
+        }
+    }
+
+    /// The documents column is padded to its widest cell, so a one-digit count
+    /// lines up with a three-digit one.
+    #[test]
+    fn render_listings_aligns_document_counts_of_different_widths() {
+        let listings = vec![
+            listing("alpha", "corpus", 1, 2),
+            listing("beta", "corpus/more", 123, 4),
+        ];
+
+        assert_eq!(
+            render_listings(&listings),
+            "alpha  corpus       1 documents    2 chunks\n\
+             beta   corpus/more  123 documents  4 chunks"
+        );
+    }
+
+    /// Padding is counted in characters, so a multi-byte name and root still
+    /// line the columns up.
+    #[test]
+    fn render_listings_aligns_multi_byte_names_and_roots() {
+        let listings = vec![
+            listing("münchen", "資料", 1, 5),
+            listing("oslo", "data", 1, 7),
+        ];
+
+        assert_eq!(
+            render_listings(&listings),
+            "münchen  資料    1 documents  5 chunks\n\
+             oslo     data  1 documents  7 chunks"
+        );
+    }
+
+    #[test]
+    fn render_listings_of_an_empty_slice_is_empty() {
+        assert_eq!(render_listings(&[]), "");
+    }
 }
