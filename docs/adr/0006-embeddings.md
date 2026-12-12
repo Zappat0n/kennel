@@ -12,7 +12,7 @@ Two things have to be decided here that the PRD does not: how a vector becomes a
 
 ## Decision
 
-**One client, one endpoint.** `src/rag/embed.rs` posts `{"model": …, "input": [ … ]}` to `{base_url}/embeddings` and reads `{"data": [{"index": …, "embedding": [ … ]}]}`. It shares the chat client's transport — the same base URL, `Authorization: Bearer <key>`, rustls, a 60 s timeout and a `kennel/<version>` user agent — so the provider configuration stays one thing. Entries are sorted by `index` and checked to cover `0..n` with one non-empty vector each; anything else is a shape error rather than a silently rotated result.
+**One client, one endpoint.** `src/rag/embed.rs` posts `{"model": …, "input": [ … ]}` to `{base_url}/embeddings` and reads `{"data": [{"index": …, "embedding": [ … ]}]}`. It shares the chat client's transport — the same base URL, `Authorization: Bearer <key>`, rustls, a 60 s timeout and a `kennel/<version>` user agent — so the provider configuration stays one thing. Entries are sorted by `index` and checked to cover `0..n` with one non-empty vector each, all of the same length; anything else — a missing or repeated index, an empty vector, a ragged answer whose later vector differs from the first — is a shape error rather than a silently rotated or half-scored result.
 
 **The vector is a little-endian `f32` blob.** `chunks.embedding` is `BLOB` and holds `value.to_le_bytes()` for each component in order; `knowledge_bases.dimensions` is that blob's length in floats, and is what lets a stored vector be compared with a query vector's length. A blob whose length is not a multiple of four decodes to the whole values it holds and its shorter vector is then skipped by the length check, never read out of bounds.
 

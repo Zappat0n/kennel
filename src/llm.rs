@@ -389,24 +389,16 @@ fn mentions_context_limit(body: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
-/// Whitespace is collapsed so a multi-line provider body stays one line, and
-/// the result is capped so an HTML error page cannot flood the terminal.
+/// Whitespace is collapsed so a multi-line provider body stays one line, and the
+/// result is capped so an HTML error page cannot flood the terminal. The collapse
+/// and the cap are [`crate::text::capped_line`]'s; only the "nothing at all" case
+/// is this function's own.
 fn summarize(body: &str) -> String {
-    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = crate::text::capped_line(body, MAX_BODY_CHARS);
 
     if flat.is_empty() {
         return "empty response body".to_owned();
     }
 
-    truncate(&flat)
-}
-
-fn truncate(text: &str) -> String {
-    if text.chars().count() <= MAX_BODY_CHARS {
-        return text.to_owned();
-    }
-
-    let mut truncated: String = text.chars().take(MAX_BODY_CHARS - 1).collect();
-    truncated.push('…');
-    truncated
+    flat
 }

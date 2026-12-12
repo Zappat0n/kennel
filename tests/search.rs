@@ -35,6 +35,15 @@ fn vector_for(text: &str) -> Vec<f32> {
 /// A stub endpoint that answers `vector_for` for each input, and optionally
 /// records how many inputs each request carried.
 fn stub(sizes: Option<Arc<Mutex<Vec<usize>>>>) -> ServerGuard {
+    stub_with(sizes, vector_for)
+}
+
+/// The same stub with a caller-supplied vector function, so a test can make every
+/// chunk tie or change the vector length between two ingests.
+fn stub_with(
+    sizes: Option<Arc<Mutex<Vec<usize>>>>,
+    vector_for: fn(&str) -> Vec<f32>,
+) -> ServerGuard {
     let mut server = mockito::Server::new();
 
     server
@@ -201,6 +210,10 @@ fn state_file(state: &TempDir) -> std::path::PathBuf {
     state.path().join("state").join("state.sqlite3")
 }
 
+fn connect(state: &TempDir) -> rusqlite::Connection {
+    rusqlite::Connection::open(state_file(state)).expect("the state file opens")
+}
+
 /// Ingests the three-document fixture and asserts the add itself succeeded, so a
 /// later failure is about search and not about ingest.
 fn ingest(state: &TempDir, server: &ServerGuard) {
@@ -231,6 +244,58 @@ fn search_ranks_the_chunks_and_prints_the_exact_lines() {
          0.80  orbit.txt#1    The Moon orbits Earth.\n"
     );
     assert_eq!(stderr(&searched), "");
+}
+
+/// Equal scores are ordered by document path and then by ordinal, so `alpha.md`
+/// comes before `zeta.md` and `zeta.md#1` before `zeta.md#2` even though they all
+/// score 1.00. The comparator itself is pinned by a unit test in
+/// `src/rag/search.rs`, because SQL's scan order need not be the printed order.
+#[test]
+fn equal_scores_are_ordered_by_document_path_then_ordinal() {
+    let state = workspace();
+    let server = stub_with(None, |_| vec![1.0, 0.0]);
+    let directory = workspace();
+
+    std::fs::write(directory.path().join("alpha.md"), "alpha one")
+        .expect("the alpha fixture is written");
+    std::fs::write(directory.path().join("zeta.md"), "z".repeat(20))
+        .expect("the zeta fixture is written");
+
+    for document in ["zeta.md", "alpha.md"] {
+        let path = directory
+            .path()
+            .join(document)
+            .to_string_lossy()
+            .into_owned();
+        let added = run(kennel(&state, &server).args([
+            "corpus",
+            "add",
+            &path,
+            "--name",
+            "demo",
+            "--size",
+            "10",
+            "--overlap",
+            "0",
+        ]));
+
+        assert!(
+            added.status.success(),
+            "{document} exit: {} stderr: {}",
+            added.status,
+            stderr(&added)
+        );
+    }
+
+    let searched = run(kennel(&state, &server).args(["search", "anything", "--corpus", "demo"]));
+
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(
+        stdout(&searched),
+        "1.00  alpha.md#1  alpha one\n\
+         1.00  zeta.md#1   zzzzzzzzzz\n\
+         1.00  zeta.md#2   zzzzzzzzzz\n"
+    );
 }
 
 #[test]
@@ -459,6 +524,46 @@ fn an_embedding_model_mismatch_names_both_models() {
         stdout(&again),
         "demo: 3 documents, 3 chunks (size=800 overlap=100)\n"
     );
+}
+
+/// The vector length can only be compared after the provider answers, so a corpus
+/// that changes length is refused before the write transaction: both numbers are
+/// named, and the stored `dimensions` and chunk rows are left as they were.
+#[test]
+fn a_changed_vector_length_is_refused_and_leaves_the_corpus_unchanged() {
+    let state = workspace();
+    let directory = corpus();
+    let path = directory.path().to_string_lossy().into_owned();
+    let three = stub(None);
+    let five = stub_with(None, |_| vec![0.5; 5]);
+
+    let first = run(kennel(&state, &three).args(["corpus", "add", &path, "--name", "demo"]));
+    assert!(first.status.success(), "exit: {}", first.status);
+
+    let second = run(kennel(&state, &five).args(["corpus", "add", &path, "--name", "demo"]));
+
+    assert_eq!(second.status.code(), Some(1), "exit: {}", second.status);
+    assert_eq!(stdout(&second), "");
+    assert_eq!(
+        stderr(&second),
+        "error: knowledge base 'demo' stores 3-dimensional vectors, but this model produced 5; \
+         remove it with 'corpus remove demo' to switch models\n"
+    );
+
+    let connection = connect(&state);
+    let dimensions: i64 = connection
+        .query_row(
+            "SELECT dimensions FROM knowledge_bases WHERE name = 'demo'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the dimensions read");
+    let chunks: i64 = connection
+        .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
+        .expect("the chunk count reads");
+
+    assert_eq!(dimensions, 3, "the failed add rewrote the stored length");
+    assert_eq!(chunks, 3, "the failed add changed the stored chunks");
 }
 
 /// The model resolves like every other config field: the flag first, then

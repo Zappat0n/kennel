@@ -44,11 +44,12 @@ pub struct Embedder {
 }
 
 /// The wire request: a model and the texts to embed, in the order the caller
-/// wants the vectors back.
+/// wants the vectors back. The inputs are borrowed, so a caller that already holds
+/// the corpus does not have to copy it to send it.
 #[derive(Serialize)]
 struct EmbeddingRequest<'a> {
     model: &'a str,
-    input: &'a [String],
+    input: &'a [&'a str],
 }
 
 #[derive(Deserialize)]
@@ -119,18 +120,21 @@ impl Embedder {
     /// Embeds every text and returns one vector per input, in input order.
     ///
     /// Inputs are sent in batches of [`BATCH_INPUT_CAP`]; an empty list makes no
-    /// request at all, so a corpus of empty documents costs nothing.
-    pub fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, RagError> {
+    /// request at all, so a corpus of empty documents costs nothing. Each input is
+    /// only borrowed, so `corpus add` passes slices of the chunks it already holds
+    /// instead of a second copy of every chunk's text.
+    pub fn embed<S: AsRef<str>>(&self, texts: &[S]) -> Result<Vec<Vec<f32>>, RagError> {
         let mut vectors = Vec::with_capacity(texts.len());
 
         for batch in texts.chunks(BATCH_INPUT_CAP) {
-            vectors.extend(self.embed_batch(batch)?);
+            let inputs: Vec<&str> = batch.iter().map(AsRef::as_ref).collect();
+            vectors.extend(self.embed_batch(&inputs)?);
         }
 
         Ok(vectors)
     }
 
-    fn embed_batch(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, RagError> {
+    fn embed_batch(&self, inputs: &[&str]) -> Result<Vec<Vec<f32>>, RagError> {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
@@ -171,11 +175,16 @@ impl Embedder {
 /// Parses a success body into vectors in request order.
 ///
 /// Three failures are distinct rather than one: a body that is not JSON is
-/// malformed, a body that carries the wrong number of vectors or an empty one is
-/// the wrong shape, and either is reported with the request's count so the
-/// message says what was expected. A vector's `index` is sorted on because the
-/// provider may answer out of order, and an index that does not cover `0..n` is
-/// a shape failure rather than a silently rotated result.
+/// malformed, a body that carries the wrong number of vectors, an empty one or a
+/// vector of another length is the wrong shape, and each is reported with the
+/// request's count or the offending index so the message says what was expected. A
+/// vector's `index` is sorted on because the provider may answer out of order, and
+/// an index that does not cover `0..n` is a shape failure rather than a silently
+/// rotated result.
+///
+/// One model produces one length, so a ragged answer is refused here: the corpus
+/// pins a single `dimensions` from the first vector, and every row of another
+/// length would then be skipped by every later search without saying why.
 fn parse(body: &str, expected: usize) -> Result<Vec<Vec<f32>>, RagError> {
     let parsed: EmbeddingResponse =
         serde_json::from_str(body).map_err(|error| RagError::EmbeddingMalformed {
@@ -195,6 +204,7 @@ fn parse(body: &str, expected: usize) -> Result<Vec<Vec<f32>>, RagError> {
     data.sort_by_key(|entry| entry.index);
 
     let mut vectors = Vec::with_capacity(expected);
+    let mut length: Option<usize> = None;
 
     for (position, entry) in data.into_iter().enumerate() {
         if entry.index != position {
@@ -209,6 +219,20 @@ fn parse(body: &str, expected: usize) -> Result<Vec<Vec<f32>>, RagError> {
             });
         }
 
+        let produced = entry.embedding.len();
+
+        match length {
+            Some(first) if produced != first => {
+                return Err(RagError::EmbeddingShape {
+                    message: format!(
+                        "input {position} came back with {produced} dimensions, not {first}"
+                    ),
+                });
+            }
+            Some(_) => {}
+            None => length = Some(produced),
+        }
+
         vectors.push(entry.embedding);
     }
 
@@ -216,21 +240,17 @@ fn parse(body: &str, expected: usize) -> Result<Vec<Vec<f32>>, RagError> {
 }
 
 /// Whitespace is collapsed so a multi-line provider body stays one line, and the
-/// result is capped so an HTML error page cannot flood the terminal.
+/// result is capped so an HTML error page cannot flood the terminal. The collapse
+/// and the cap are [`crate::text::capped_line`]'s; only the "nothing at all" case
+/// is this function's own.
 fn summarize(body: &str) -> String {
-    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = crate::text::capped_line(body, MAX_BODY_CHARS);
 
     if flat.is_empty() {
         return "empty response body".to_owned();
     }
 
-    if flat.chars().count() <= MAX_BODY_CHARS {
-        return flat;
-    }
-
-    let mut truncated: String = flat.chars().take(MAX_BODY_CHARS - 1).collect();
-    truncated.push('…');
-    truncated
+    flat
 }
 
 #[cfg(test)]
@@ -323,7 +343,7 @@ mod tests {
 
         assert!(
             embedder
-                .embed(&[])
+                .embed::<&str>(&[])
                 .expect("no input is not a failure")
                 .is_empty()
         );
@@ -438,6 +458,34 @@ mod tests {
             .expect_err("a repeated index must fail");
 
         assert!(matches!(error, RagError::EmbeddingShape { .. }));
+    }
+
+    /// One model produces one length. A ragged answer must be refused with the
+    /// offending index and both lengths, not stored with a `dimensions` that
+    /// describes only some rows.
+    #[test]
+    fn a_vector_of_another_length_is_a_shape_error_naming_both_lengths() {
+        let mut server = Server::new();
+        server
+            .mock("POST", "/embeddings")
+            .with_status(200)
+            .with_body(
+                r#"{"data":[
+                    {"index":0,"embedding":[1.0,2.0,3.0]},
+                    {"index":1,"embedding":[4.0,5.0]}
+                ]}"#,
+            )
+            .create();
+
+        let error = embedder(server.url())
+            .embed(&texts(2))
+            .expect_err("a ragged response must fail");
+
+        assert!(matches!(error, RagError::EmbeddingShape { .. }));
+        let message = error.to_string();
+        assert!(message.contains("input 1"), "message: {message}");
+        assert!(message.contains("2 dimensions"), "message: {message}");
+        assert!(message.contains("not 3"), "message: {message}");
     }
 
     #[test]

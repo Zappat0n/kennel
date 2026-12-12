@@ -17,6 +17,7 @@ use kennel::state;
 use kennel::tools;
 use kennel::tools::final_answer::{FinalAnswer, NAME as FINAL_ANSWER};
 use kennel::trace::Trace;
+use rusqlite::Connection;
 use serde_json::Value;
 
 const USAGE: &str = "Usage: kennel [OPTIONS]";
@@ -782,30 +783,56 @@ fn corpus_add(
     }
 }
 
-/// `corpus list`: one aligned line per knowledge base, sorted by name. A state
-/// file that does not exist yet is an empty corpus, so this reads it only when
-/// it is there and never creates one to report that nothing exists.
-fn corpus_list() -> ExitCode {
+/// Opens the state file only when it is already there.
+///
+/// `Ok(None)` means the file does not exist yet, and the caller decides what that
+/// means: an empty corpus for `corpus list`, a missing knowledge base for
+/// `corpus remove` and `search`. Every other failure has already been printed and
+/// is carried as the exit code, so the three read-only commands share one
+/// prologue — and none of them creates a state file just to report that nothing
+/// exists.
+fn open_state_if_present() -> Result<Option<Connection>, ExitCode> {
     let path = match state::path() {
         Ok(path) => path,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+        Err(error) => {
+            return Err(emit(
+                io::stderr(),
+                &format!("error: {error}"),
+                ExitCode::from(1),
+            ));
+        }
     };
 
     match std::fs::metadata(&path) {
         Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return ExitCode::SUCCESS,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return emit(
+            return Err(emit(
                 io::stderr(),
                 &format!("error: cannot read {}: {error}", path.display()),
                 ExitCode::from(1),
-            );
+            ));
         }
     }
 
-    let connection = match state::open() {
-        Ok(connection) => connection,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    match state::open() {
+        Ok(connection) => Ok(Some(connection)),
+        Err(error) => Err(emit(
+            io::stderr(),
+            &format!("error: {error}"),
+            ExitCode::from(1),
+        )),
+    }
+}
+
+/// `corpus list`: one aligned line per knowledge base, sorted by name. A state
+/// file that does not exist yet is an empty corpus, so this reads it only when
+/// it is there and never creates one to report that nothing exists.
+fn corpus_list() -> ExitCode {
+    let connection = match open_state_if_present() {
+        Ok(Some(connection)) => connection,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(code) => return code,
     };
 
     let listings = match rag::list(&connection) {
@@ -863,36 +890,10 @@ fn max_width<'a>(listings: &'a [Listing], project: impl Fn(&'a Listing) -> Cow<'
 /// file that does not exist yet is read only when it is there, so the command
 /// never creates one just to report that nothing exists.
 fn corpus_remove(name: &str) -> ExitCode {
-    let path = match state::path() {
-        Ok(path) => path,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
-    };
-
-    match std::fs::metadata(&path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let missing = rag::RagError::MissingKnowledgeBase {
-                name: name.to_owned(),
-            };
-
-            return emit(
-                io::stderr(),
-                &format!("error: {missing}"),
-                ExitCode::from(1),
-            );
-        }
-        Err(error) => {
-            return emit(
-                io::stderr(),
-                &format!("error: cannot read {}: {error}", path.display()),
-                ExitCode::from(1),
-            );
-        }
-    }
-
-    let connection = match state::open() {
-        Ok(connection) => connection,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    let connection = match open_state_if_present() {
+        Ok(Some(connection)) => connection,
+        Ok(None) => return missing_knowledge_base(name),
+        Err(code) => return code,
     };
 
     match rag::remove(&connection, name) {
@@ -922,28 +923,10 @@ fn corpus_remove(name: &str) -> ExitCode {
 /// missing key or base URL is exit 2, like `ask`) and embeds the query. No hits is
 /// a successful answer that prints nothing at all.
 fn search(query: &str, name: &str, k: usize, min_score: f32) -> ExitCode {
-    let path = match state::path() {
-        Ok(path) => path,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
-    };
-
-    match std::fs::metadata(&path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return missing_knowledge_base(name);
-        }
-        Err(error) => {
-            return emit(
-                io::stderr(),
-                &format!("error: cannot read {}: {error}", path.display()),
-                ExitCode::from(1),
-            );
-        }
-    }
-
-    let connection = match state::open() {
-        Ok(connection) => connection,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    let connection = match open_state_if_present() {
+        Ok(Some(connection)) => connection,
+        Ok(None) => return missing_knowledge_base(name),
+        Err(code) => return code,
     };
 
     let target = match rag::embedding_target(&connection, name) {

@@ -71,7 +71,7 @@ pub fn search(
     // The corpus was embedded with this model, so the query must be too: a
     // vector from another model is not in the same space.
     let embedder = embedder.with_model(&model);
-    let vectors = embedder.embed(&[query.to_owned()])?;
+    let vectors = embedder.embed(&[query])?;
     let Some(query_vector) = vectors.first() else {
         return Ok(Vec::new());
     };
@@ -99,18 +99,28 @@ pub fn search(
         });
     }
 
-    hits.sort_by(|left, right| {
-        right
-            .score
-            .partial_cmp(&left.score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| left.document.cmp(&right.document))
-            .then_with(|| left.ordinal.cmp(&right.ordinal))
-    });
+    hits.sort_by(order);
 
     hits.truncate(k);
 
     Ok(hits)
+}
+
+/// The rank order: score descending, then document path ascending, then ordinal
+/// ascending.
+///
+/// The last two keys are what make equal scores reproducible: `search` sorts a
+/// slice whose order came from SQL, and SQL promises nothing, so without them a
+/// repeated query over an unchanged corpus could print the same lines in another
+/// order. A NaN score cannot occur (cosine returns a number, at worst `0.0`), so
+/// the fallback is only there to keep the comparator total.
+fn order(left: &Hit, right: &Hit) -> Ordering {
+    right
+        .score
+        .partial_cmp(&left.score)
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| left.document.cmp(&right.document))
+        .then_with(|| left.ordinal.cmp(&right.ordinal))
 }
 
 /// Cosine similarity, or `None` when the vectors cannot be compared.
@@ -143,19 +153,10 @@ pub fn cosine(left: &[f32], right: &[f32]) -> Option<f32> {
 /// The first [`SNIPPET_CHARS`] characters of `text`, on one line.
 ///
 /// Every run of whitespace — a newline between paragraphs, a tab in a table —
-/// becomes one space, so the snippet is a single terminal line. A text that had
-/// to be cut loses its last character to the `…`, keeping the total at
-/// [`SNIPPET_CHARS`], which is the rule [`crate::llm`] uses for a capped body.
+/// becomes one space, so the snippet is a single terminal line; the collapse and
+/// the cap, ellipsis included, are [`crate::text::capped_line`]'s.
 pub fn snippet(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-
-    if collapsed.chars().count() <= SNIPPET_CHARS {
-        return collapsed;
-    }
-
-    let mut truncated: String = collapsed.chars().take(SNIPPET_CHARS - 1).collect();
-    truncated.push('…');
-    truncated
+    crate::text::capped_line(text, SNIPPET_CHARS)
 }
 
 #[cfg(test)]
@@ -194,6 +195,44 @@ mod tests {
     #[test]
     fn vectors_of_different_lengths_are_not_comparable() {
         assert_eq!(cosine(&[1.0, 2.0], &[1.0]), None);
+    }
+
+    fn hit(score: f32, document: &str, ordinal: i64) -> Hit {
+        Hit {
+            score,
+            document: document.to_owned(),
+            ordinal,
+            snippet: String::new(),
+        }
+    }
+
+    /// Equal scores fall to document path and then ordinal, whatever order the
+    /// slice arrived in. Removing either key leaves this order wrong.
+    #[test]
+    fn equal_scores_rank_by_document_path_then_ordinal() {
+        let mut hits = [
+            hit(1.0, "zeta.md", 2),
+            hit(0.5, "alpha.md", 2),
+            hit(1.0, "zeta.md", 1),
+            hit(1.0, "alpha.md", 1),
+        ];
+
+        hits.sort_by(order);
+
+        let ranked: Vec<(&str, i64)> = hits
+            .iter()
+            .map(|hit| (hit.document.as_str(), hit.ordinal))
+            .collect();
+
+        assert_eq!(
+            ranked,
+            vec![
+                ("alpha.md", 1),
+                ("zeta.md", 1),
+                ("zeta.md", 2),
+                ("alpha.md", 2),
+            ]
+        );
     }
 
     #[test]

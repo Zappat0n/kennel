@@ -275,15 +275,22 @@ pub fn add(
     }
 
     let mut planned = Vec::with_capacity(documents.len());
-    let mut texts = Vec::new();
 
     for (document, text) in &documents {
-        let windows = chunk(text, config);
-        texts.extend(windows.iter().cloned());
-        planned.push((document, windows));
+        planned.push((document, chunk(text, config)));
     }
 
+    // The inputs borrow the chunks `planned` already owns, so the corpus is held
+    // once during the embedding call rather than twice.
+    let texts: Vec<&str> = planned
+        .iter()
+        .flat_map(|(_, windows)| windows.iter().map(String::as_str))
+        .collect();
+
     let vectors = embedder.embed(&texts)?;
+
+    // `parse` has refused a ragged response, so every vector has the length of the
+    // first one: pinning `dimensions` from that first vector describes them all.
     let produced = vectors.first().map(Vec::len);
 
     if let (Some(stored), Some(produced)) = (stored_dimensions, produced)

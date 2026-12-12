@@ -15,6 +15,9 @@ pub mod registry;
 pub mod replay;
 pub mod request;
 pub mod state;
+/// The one "collapse to a line and cap it" rule, shared by provider errors,
+/// embedding errors and search snippets.
+pub(crate) mod text;
 pub mod tool;
 pub mod tools;
 pub mod trace;
