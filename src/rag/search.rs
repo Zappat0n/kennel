@@ -1,9 +1,10 @@
 //! Retrieval, second half: one query, cosine and a ranked list.
 //!
 //! Every vector is already in the state file, so a search is one embedding call
-//! for the query and then pure Rust: decode each stored vector, score it against
-//! the query with cosine, drop what is below the threshold and sort. Nothing is
-//! ranked in SQL, because the score is not a column and SQLite has no cosine.
+//! for the query and then pure Rust: each stored vector is decoded as its row is
+//! read, scored against the query with cosine, dropped if it is below the
+//! threshold, and kept only if it is better than the worst of the top `k`. Nothing
+//! is ranked in SQL, because the score is not a column and SQLite has no cosine.
 //!
 //! Two rules keep the ordering stable and honest (ADR 0006):
 //!
@@ -17,6 +18,7 @@
 //! single spaces so a citation stays one terminal line.
 
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 use rusqlite::Connection;
 
@@ -48,8 +50,9 @@ pub struct Hit {
 ///
 /// A knowledge base that does not exist is [`RagError::MissingKnowledgeBase`],
 /// the same answer `corpus remove` gives. One that predates embeddings has no
-/// model to embed with and no vector to compare, so it has no hits and makes no
-/// network call: re-running `corpus add` is what fills it.
+/// model to embed with, and one that has a model but no embedded chunk has nothing
+/// to score: both have no hits and make no network call. Re-running `corpus add`
+/// is what fills either.
 pub fn search(
     connection: &Connection,
     embedder: &Embedder,
@@ -68,6 +71,12 @@ pub fn search(
         return Ok(Vec::new());
     };
 
+    // Nothing can be a hit when no chunk carries a vector, and nowhere to put one
+    // when `k` is zero: answer before spending a provider call on the query.
+    if k == 0 || !store::has_embedded_chunks(connection, knowledge_base)? {
+        return Ok(Vec::new());
+    }
+
     // The corpus was embedded with this model, so the query must be too: a
     // vector from another model is not in the same space.
     let embedder = embedder.with_model(&model);
@@ -76,34 +85,97 @@ pub fn search(
         return Ok(Vec::new());
     };
 
-    let mut hits = Vec::new();
+    let mut top = TopHits::new(k);
 
-    for chunk in store::chunks_with_embeddings(connection, knowledge_base)? {
+    // One row at a time: the corpus is never collected, and the heap stays at
+    // most `k` hits however many chunks the knowledge base holds.
+    store::each_embedded_chunk(connection, knowledge_base, |chunk| {
         let stored = store::decode_vector(&chunk.embedding);
 
         // A vector of another length is a row this model cannot score; skipping
         // it is the same answer as a `NULL` vector.
         let Some(score) = cosine(query_vector, &stored) else {
-            continue;
+            return;
         };
 
         if score < min_score {
-            continue;
+            return;
         }
 
-        hits.push(Hit {
+        top.push(Hit {
             score,
             document: chunk.document,
             ordinal: chunk.ordinal,
             snippet: snippet(&chunk.text),
         });
+    })?;
+
+    Ok(top.into_sorted())
+}
+
+/// At most `k` hits, kept while the corpus streams past.
+///
+/// A `BinaryHeap` is a max-heap whose `Ord` is [`order`], so its top is the *worst*
+/// hit still kept — the one a better hit replaces. Draining and sorting it with the
+/// same comparator is what makes the printed order identical to the naive
+/// "score every chunk, sort, truncate" it replaces.
+struct TopHits {
+    k: usize,
+    heap: BinaryHeap<Ranked>,
+}
+
+impl TopHits {
+    fn new(k: usize) -> Self {
+        TopHits {
+            k,
+            heap: BinaryHeap::new(),
+        }
     }
 
-    hits.sort_by(order);
+    fn push(&mut self, hit: Hit) {
+        if self.k == 0 {
+            return;
+        }
 
-    hits.truncate(k);
+        let ranked = Ranked(hit);
 
-    Ok(hits)
+        if self.heap.len() < self.k {
+            self.heap.push(ranked);
+        } else if let Some(worst) = self.heap.peek()
+            && order(&ranked.0, &worst.0) == Ordering::Less
+        {
+            self.heap.pop();
+            self.heap.push(ranked);
+        }
+    }
+
+    fn into_sorted(self) -> Vec<Hit> {
+        let mut hits: Vec<Hit> = self.heap.into_iter().map(|ranked| ranked.0).collect();
+        hits.sort_by(order);
+
+        hits
+    }
+}
+
+/// A [`Hit`] with the total order [`order`] gives it, so it can live in a heap.
+///
+/// `Hit` holds an `f32` and so cannot be `Ord` itself; the wrapper's whole job is
+/// that ordering, and it is the only place the comparator reaches the heap.
+#[derive(PartialEq)]
+struct Ranked(Hit);
+
+impl Eq for Ranked {}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> Ordering {
+        order(&self.0, &other.0)
+    }
 }
 
 /// The rank order: score descending, then document path ascending, then ordinal
@@ -233,6 +305,44 @@ mod tests {
                 ("alpha.md", 2),
             ]
         );
+    }
+
+    /// The bounded selection must print exactly what "score all, sort, truncate"
+    /// prints, ties included: the heap is the only place outside [`order`] that
+    /// decides which hits survive.
+    #[test]
+    fn the_bounded_selection_matches_the_naive_sort_and_truncate() {
+        let corpus = [
+            hit(0.9, "alpha.md", 1),
+            hit(0.42, "zeta.md", 2),
+            hit(0.9, "zeta.md", 1),
+            hit(0.42, "alpha.md", 2),
+            hit(0.7, "moon.md", 3),
+            hit(0.42, "moon.md", 1),
+            hit(0.9, "alpha.md", 2),
+        ];
+
+        for k in 1..=corpus.len() + 2 {
+            let mut naive = corpus.to_vec();
+            naive.sort_by(order);
+            naive.truncate(k);
+
+            let mut top = TopHits::new(k);
+
+            for hit in &corpus {
+                top.push(hit.clone());
+            }
+
+            assert_eq!(top.into_sorted(), naive, "k={k}");
+        }
+    }
+
+    #[test]
+    fn a_zero_k_keeps_nothing() {
+        let mut top = TopHits::new(0);
+        top.push(hit(1.0, "alpha.md", 1));
+
+        assert!(top.into_sorted().is_empty());
     }
 
     #[test]

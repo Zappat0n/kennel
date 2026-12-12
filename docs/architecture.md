@@ -1,10 +1,10 @@
 # Architecture — Kennel
 
-- **Status:** target design. No implementation exists; the previous tree was removed on 2026-12-10 and is being rebuilt in version order.
+- **Status:** v0.1–v0.4 are on disk — the binary, config, the provider call, tools, the ReAct agent, the corpus and its embeddings; v0.5 and later are target design, still built in version order.
 - **Scope:** this file is the home for *how*. `docs/prd.md` is *what* and *why*. `docs/tasks.md` is *when* and *proof*.
 - **Decisions:** [ADR 0001](adr/0001-stack.md) stack · [ADR 0002](adr/0002-crate-boundaries.md) one binary until v0.8 · [ADR 0003](adr/0003-sqlite-only.md) SQLite only · [ADR 0005](adr/0005-pdf-extraction.md) PDF extraction with `pdf-extract` · [ADR 0006](adr/0006-embeddings.md) embeddings and vector search.
 
-Nothing below describes code on disk. Each contract names the version that builds it. If a section and `docs/tasks.md` disagree, the task file wins.
+The module map describes what exists; each contract names the version that builds it, so a later section is still a target. If a section and `docs/tasks.md` disagree, the task file wins.
 
 ---
 
@@ -54,7 +54,7 @@ main ──▶ platform serve | CLI subcommands
 
 ## 2. Planned, by version
 
-Everything is planned. Nothing is shipped.
+Rows for v0.1–v0.4 describe what is on disk; later rows are planned.
 
 | Component | Version | Task |
 |---|---|---|

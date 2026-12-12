@@ -45,12 +45,15 @@ Measured on 2026-12-12 on the development machine, against the configured gatewa
 
 The `corpus add` and `search` paths were also exercised against a local stub `/embeddings` endpoint in `tests/corpus.rs` and `tests/search.rs`, which is what runs in CI. The numbers above are the live run, not the stub's.
 
+A provider error body is echoed only after `crate::text::scrub_secrets` has replaced a `Bearer <token>` run and any key-shaped identifier with `[redacted]`, because the body is the gateway's own text and may reflect the request it was sent; the result is then collapsed and capped like every other error line.
+
 ## Consequences
 
 Positive:
 
 - Ingest and search need no new configuration: the provider that answers chat also answers embeddings, and one model name is one field.
 - Comparing a query with a corpus is a pure Rust loop over already-stored bytes, so `cargo test` covers ranking without a provider, a key or a network.
+- Scoring streams the corpus and holds only the top `k`, so a query's memory is bounded by `k` however large the corpus is, and a corpus with no embedded chunk answers without a provider call at all.
 - An old state file opens and works; the migration is additive, so a downgrade to v0.4-01 still reads the tables it knows.
 
 Negative:
@@ -58,7 +61,7 @@ Negative:
 - `corpus add` is no longer a local command. It costs one embedding call per 64 chunks, and re-adding a document re-embeds it even when its text did not change — there is no content hash to skip with.
 - A corpus ingested with one model cannot be topped up with another. Changing models means removing the knowledge base and adding it again, which loses its `created_at` and any document the root no longer contains.
 - Vectors live in the same row as the text, so a 1536-dimension corpus is roughly 6 KB of blob per 800 characters of text. That is the storage cost of not having a separate vector store, and it is the reason the corpus size cap is a later task.
-- Cosine over every chunk is linear in the corpus: fine at v0.4's fixture scale, and the reason the keyword fallback (T-v04-03) and the platform store's FTS5 index exist.
+- Cosine over every chunk is still linear in the corpus even though it streams: fine at v0.4's fixture scale, and the reason the keyword fallback (T-v04-03) and the platform store's FTS5 index exist.
 
 ## Rejected alternatives
 

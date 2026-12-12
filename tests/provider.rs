@@ -295,7 +295,9 @@ fn a_refused_connection_is_a_network_error() {
 #[test]
 fn an_unknown_status_is_reported_with_a_truncated_body() {
     let mut server = Server::new();
-    let body = "x".repeat(1000);
+    // A long body of ordinary words: a single 1000-character run is scrubbed as a
+    // key-shaped token, so it would no longer exercise the cap.
+    let body = "the gateway is unavailable and says nothing useful ".repeat(40);
     server
         .mock("POST", "/chat/completions")
         .with_status(500)

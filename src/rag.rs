@@ -37,7 +37,7 @@ use rusqlite::Connection;
 pub use chunk::{ChunkConfig, ChunkConfigError, DEFAULT_OVERLAP, DEFAULT_SIZE, chunk};
 pub use embed::Embedder;
 pub use search::{DEFAULT_K, DEFAULT_MIN_SCORE, Hit, SNIPPET_CHARS, search};
-pub use store::{EmbeddingTarget, Listing, embedding_target};
+pub use store::{EmbeddingTarget, Listing, embedding_target, has_embedded_chunks};
 
 /// What one `corpus add` did, for its one-line report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,8 +222,9 @@ impl From<rusqlite::Error> for RagError {
 ///
 /// An existing knowledge base is pinned to the model it was ingested with
 /// (ADR 0006): a caller whose [`Embedder::model`] differs is refused before any
-/// embedding call, because two models' vectors are not comparable. The produced
-/// vector length is checked against the stored `dimensions` for the same reason.
+/// file is read or any embedding call made, because two models' vectors are not
+/// comparable. The produced vector length is checked against the stored
+/// `dimensions` for the same reason, but only once the provider has answered.
 ///
 /// PDF extraction swaps the process-wide panic hook around `catch_unwind`, so
 /// callers must not ingest from two threads at once; see
@@ -235,6 +236,25 @@ pub fn add(
     name: &str,
     config: ChunkConfig,
 ) -> Result<Ingest, RagError> {
+    // One indexed read, so a refused caller pays nothing for the corpus it cannot
+    // add to — not a directory walk and not a PDF extraction.
+    let existing = store::embedding_target(connection, name)?;
+    let stored_dimensions = existing.as_ref().and_then(|target| target.dimensions);
+
+    // The stored model wins over the caller's. A row from v0.4-01 has no model
+    // yet, so it adopts the caller's without a mismatch.
+    if let Some(stored) = existing
+        .as_ref()
+        .and_then(|target| target.model.as_deref())
+        .filter(|stored| *stored != embedder.model())
+    {
+        return Err(RagError::EmbeddingModelMismatch {
+            name: name.to_owned(),
+            stored: stored.to_owned(),
+            requested: embedder.model().to_owned(),
+        });
+    }
+
     let metadata = fs::metadata(target).map_err(|source| RagError::Read {
         path: target.to_owned(),
         source,
@@ -256,23 +276,6 @@ pub fn add(
             path: target.to_owned(),
         });
     };
-
-    let existing = store::embedding_target(connection, name)?;
-    let stored_dimensions = existing.as_ref().and_then(|target| target.dimensions);
-
-    // The stored model wins over the caller's. A row from v0.4-01 has no model
-    // yet, so it adopts the caller's without a mismatch.
-    if let Some(stored) = existing
-        .as_ref()
-        .and_then(|target| target.model.as_deref())
-        .filter(|stored| *stored != embedder.model())
-    {
-        return Err(RagError::EmbeddingModelMismatch {
-            name: name.to_owned(),
-            stored: stored.to_owned(),
-            requested: embedder.model().to_owned(),
-        });
-    }
 
     let mut planned = Vec::with_capacity(documents.len());
 

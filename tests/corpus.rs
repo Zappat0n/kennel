@@ -578,7 +578,8 @@ fn an_unsupported_single_file_is_a_named_error() {
     assert!(stderr.contains("notes.bin"), "stderr: {stderr:?}");
 
     // A failed add leaves the corpus empty; the state file itself may exist,
-    // because the command opens it before it reads the path.
+    // because the path is readable and the command opens it before `rag::add`
+    // rejects the file's type.
     assert_eq!(stdout(&list(&state)), "");
 }
 
@@ -598,6 +599,10 @@ fn a_missing_path_is_a_named_error() {
         "stderr: {stderr:?}"
     );
     assert!(stderr.contains("no-such-corpus"), "stderr: {stderr:?}");
+    assert!(
+        !state_file(&state).exists(),
+        "a path that cannot be read created a state file"
+    );
 }
 
 #[test]

@@ -651,6 +651,75 @@ fn add_and_search_need_no_chat_model() {
     assert_eq!(stderr(&searched), "");
 }
 
+/// A corpus with a model but no embedded chunk has nothing to score, so the query
+/// is never embedded: no request, no key needed, no output, exit 0. The empty
+/// document is what makes one: it stores the knowledge base and the model with
+/// zero chunks.
+#[test]
+fn a_corpus_with_no_embedded_chunk_makes_no_embedding_request() {
+    let state = workspace();
+    let add_stub = stub(None);
+    let directory = workspace();
+    let path = directory.path().join("empty.txt");
+    std::fs::write(&path, "").expect("the empty fixture is written");
+    let path = path.to_string_lossy().into_owned();
+
+    let added = run(kennel(&state, &add_stub).args(["corpus", "add", &path, "--name", "empty"]));
+    assert!(added.status.success(), "exit: {}", added.status);
+    assert_eq!(
+        stdout(&added),
+        "empty: 1 documents, 0 chunks (size=800 overlap=100)\n"
+    );
+
+    let mut server = mockito::Server::new();
+    let mock = server.mock("POST", "/embeddings").expect(0).create();
+
+    // No key and no model, but the stub's URL is set: a request would be visible.
+    let searched = run(kennel_without_provider(&state)
+        .env("KENNEL_BASE_URL", server.url())
+        .args(["search", "moon", "--corpus", "empty"]));
+
+    mock.assert();
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(stdout(&searched), "");
+    assert_eq!(stderr(&searched), "");
+}
+
+/// A chunk whose stored vector is shorter than the query's is skipped, not scored
+/// and not an error: one stale row must not fail the query or panic on the length
+/// difference.
+#[test]
+fn a_chunk_with_a_shorter_stored_vector_is_skipped() {
+    let state = workspace();
+    let server = stub(None);
+    ingest(&state, &server);
+
+    // `orbit.txt#1` scores 0.80 against the query. Replace its 3-dimension vector
+    // with a 2-dimension blob, which is the shape a partially migrated corpus has.
+    let connection = connect(&state);
+    let updated = connection
+        .execute(
+            "UPDATE chunks SET embedding = ?1
+              WHERE id = (SELECT c.id FROM chunks c
+                            JOIN documents d ON c.document_id = d.id
+                           WHERE d.path = 'orbit.txt')",
+            rusqlite::params![vec![0_u8; 8]],
+        )
+        .expect("the shorter blob is stored");
+    assert_eq!(updated, 1, "the fixture chunk was not updated");
+    drop(connection);
+
+    let searched =
+        run(kennel(&state, &server).args(["search", "moon perigee", "--corpus", "demo"]));
+
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(
+        stdout(&searched),
+        "0.99  perigee.txt#1  The Moon's perigee is 356,500 km.\n"
+    );
+    assert_eq!(stderr(&searched), "");
+}
+
 /// A usage error exits 2 with the usage line and touches neither the state file
 /// nor the provider.
 #[test]

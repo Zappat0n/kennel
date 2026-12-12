@@ -240,11 +240,12 @@ fn parse(body: &str, expected: usize) -> Result<Vec<Vec<f32>>, RagError> {
 }
 
 /// Whitespace is collapsed so a multi-line provider body stays one line, and the
-/// result is capped so an HTML error page cannot flood the terminal. The collapse
-/// and the cap are [`crate::text::capped_line`]'s; only the "nothing at all" case
+/// result is capped so an HTML error page cannot flood the terminal. Credentials
+/// are dropped before anything is printed, because the body is the provider's
+/// text and a gateway may reflect its own request. Only the "nothing at all" case
 /// is this function's own.
 fn summarize(body: &str) -> String {
-    let flat = crate::text::capped_line(body, MAX_BODY_CHARS);
+    let flat = crate::text::capped_line(&crate::text::scrub_secrets(body), MAX_BODY_CHARS);
 
     if flat.is_empty() {
         return "empty response body".to_owned();

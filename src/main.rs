@@ -765,6 +765,18 @@ fn corpus_add(
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     };
 
+    // The target is stat'd before the state file is opened: a path that cannot be
+    // read is exit 1 and must not create an empty state file just to report it.
+    // `rag::add` checks it again, so the library keeps its own guarantee.
+    if let Err(source) = std::fs::metadata(Path::new(path)) {
+        let error = rag::RagError::Read {
+            path: Path::new(path).to_owned(),
+            source,
+        };
+
+        return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
+    }
+
     let connection = match state::open() {
         Ok(connection) => connection,
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
@@ -918,10 +930,11 @@ fn corpus_remove(name: &str) -> ExitCode {
 /// the state file alone never asks for a key. A state file that is not there and a
 /// name that is not in it are answered first, matching `corpus remove` and
 /// creating nothing; a corpus ingested before embeddings existed has no model to
-/// embed the query with, so it answers no hits without resolving the config or
-/// touching the network. Only a corpus with a model resolves the config (a
-/// missing key or base URL is exit 2, like `ask`) and embeds the query. No hits is
-/// a successful answer that prints nothing at all.
+/// embed the query with, and one with no embedded chunk has nothing to score, so
+/// both answer no hits without resolving the config or touching the network. Only
+/// a corpus with a model and at least one vector resolves the config (a missing key
+/// or base URL is exit 2, like `ask`) and embeds the query. No hits is a successful
+/// answer that prints nothing at all.
 fn search(query: &str, name: &str, k: usize, min_score: f32) -> ExitCode {
     let connection = match open_state_if_present() {
         Ok(Some(connection)) => connection,
@@ -941,6 +954,15 @@ fn search(query: &str, name: &str, k: usize, min_score: f32) -> ExitCode {
     // already answers.
     if target.model.is_none() {
         return ExitCode::SUCCESS;
+    }
+
+    // The same answer for a corpus that has a model but no chunk carrying a
+    // vector — an empty document is enough to make one: there is nothing to score,
+    // so the query is never embedded and no key is needed to say so.
+    match rag::has_embedded_chunks(&connection, name) {
+        Ok(true) => {}
+        Ok(false) => return ExitCode::SUCCESS,
+        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     }
 
     let config = match config::resolve_embeddings(Overrides::default()) {
@@ -1014,8 +1036,8 @@ fn config_check(overrides: Overrides) -> ExitCode {
     match config::resolve(overrides) {
         Ok(config) => {
             let report = format!(
-                "base_url  {}\nmodel     {}\napi_key   set (redacted)\nsource    {}",
-                config.base_url, config.model, config.api_key_source
+                "base_url  {}\nmodel     {}\nembedding {}\napi_key   set (redacted)\nsource    {}",
+                config.base_url, config.model, config.embedding_model, config.api_key_source
             );
 
             emit(io::stdout(), &report, ExitCode::SUCCESS)

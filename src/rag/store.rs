@@ -227,13 +227,37 @@ pub fn insert_chunk(
     Ok(())
 }
 
-/// Every chunk of one knowledge base that has a vector, in no particular order:
-/// ranking is the caller's, because the score is computed in Rust rather than in
-/// SQL. A chunk with a `NULL` vector is not returned at all.
-pub fn chunks_with_embeddings(
+/// Whether the knowledge base holds at least one chunk with a vector.
+///
+/// `search` asks this before it embeds the query: a corpus that was never
+/// embedded, or one whose documents are all empty, has nothing to score, and
+/// spending a provider call to learn that is a cost with no answer.
+pub fn has_embedded_chunks(
     connection: &Connection,
     knowledge_base: &str,
-) -> rusqlite::Result<Vec<StoredChunk>> {
+) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS (
+            SELECT 1
+              FROM chunks c
+              JOIN documents d ON c.document_id = d.id
+             WHERE d.kb = ?1 AND c.embedding IS NOT NULL)",
+        params![knowledge_base],
+        |row| row.get(0),
+    )
+}
+
+/// Visits every chunk of one knowledge base that has a vector, row by row.
+///
+/// The rows are read through one streaming statement rather than collected: the
+/// caller decodes, scores and keeps at most `k` hits, so neither the corpus's text
+/// nor its vectors have to be resident at once. A chunk with a `NULL` vector is not
+/// visited at all.
+pub fn each_embedded_chunk(
+    connection: &Connection,
+    knowledge_base: &str,
+    mut visit: impl FnMut(StoredChunk),
+) -> rusqlite::Result<()> {
     let mut statement = connection.prepare(
         "SELECT d.path, c.ordinal, c.text, c.embedding
            FROM chunks c
@@ -241,16 +265,18 @@ pub fn chunks_with_embeddings(
           WHERE d.kb = ?1 AND c.embedding IS NOT NULL",
     )?;
 
-    let rows = statement.query_map(params![knowledge_base], |row| {
-        Ok(StoredChunk {
+    let mut rows = statement.query(params![knowledge_base])?;
+
+    while let Some(row) = rows.next()? {
+        visit(StoredChunk {
             document: row.get(0)?,
             ordinal: row.get(1)?,
             text: row.get(2)?,
             embedding: row.get(3)?,
-        })
-    })?;
+        });
+    }
 
-    rows.collect()
+    Ok(())
 }
 
 /// Every knowledge base, by name, with its current document and chunk counts.
