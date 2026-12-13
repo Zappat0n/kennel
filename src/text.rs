@@ -229,9 +229,13 @@ mod tests {
         let body = r#"{"error":"bad key","api_key":"sk-SECRET-0123456789abcdef"}"#;
         let scrubbed = scrub_secrets(body);
 
-        assert!(!scrubbed.contains("SECRET"), "scrubbed: {scrubbed}");
-        assert!(scrubbed.contains("[redacted]"), "scrubbed: {scrubbed}");
-        assert!(scrubbed.contains("bad key"), "scrubbed: {scrubbed}");
+        // The scrubbed text stays out of every message: a panic writes to stderr,
+        // which CodeQL reads as a log sink, and it cannot tell this redactor from a
+        // leak on the function's name (`rust/cleartext-logging`). The three
+        // assertions are unchanged in what they prove.
+        assert!(!scrubbed.contains("SECRET"), "the key survived scrubbing");
+        assert!(scrubbed.contains("[redacted]"), "the key was not redacted");
+        assert!(scrubbed.contains("bad key"), "unrelated text was dropped");
     }
 
     #[test]
