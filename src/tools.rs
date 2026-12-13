@@ -1,24 +1,37 @@
-//! The tools built into v0.2, behind one registry.
+//! The tools built in v0.2 and v0.4, behind one registry.
 //!
 //! [`registry`] is the only construction path: the CLI and, from T-v02-03, the
-//! agent loop resolve every name through [`ToolRegistry::get`]. Three built-in
-//! tools — the calculator, `http_fetch` and `current_time` — plus the dynamic
+//! agent loop resolve every name through [`ToolRegistry::get`]. Six built-in
+//! tools — the calculator, `http_fetch`, `current_time`, and the three file
+//! tools `list_files`, `read_file` and `unzip_file` — plus the dynamic
 //! `final_answer` tool a `--output` run adds for its schema.
 //!
 //! [`search_knowledge`] is deliberately not in [`registry`]: it holds a corpus's
 //! state connection and embedder, so only `kennel ask --corpus <name>` can build
 //! it, and `kennel tools list` never shows a tool the run was not given.
+//!
+//! The file tools share one confinement rule ([`files`]): every path is relative
+//! to `KENNEL_FILE_ROOT`, else the process's current directory, and must resolve
+//! inside it.
+
+mod files;
 
 pub mod calculator;
 pub mod current_time;
 pub mod final_answer;
 pub mod http_fetch;
+pub mod list_files;
+pub mod read_file;
 pub mod search_knowledge;
+pub mod unzip_file;
 
 use crate::registry::ToolRegistry;
 use crate::tools::calculator::Calculator;
 use crate::tools::current_time::CurrentTime;
 use crate::tools::http_fetch::HttpFetch;
+use crate::tools::list_files::ListFiles;
+use crate::tools::read_file::ReadFile;
+use crate::tools::unzip_file::UnzipFile;
 
 pub fn registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
@@ -34,6 +47,15 @@ pub fn registry() -> ToolRegistry {
     registry
         .register(Box::new(HttpFetch))
         .expect("the built-in http_fetch registers once");
+    registry
+        .register(Box::new(ListFiles))
+        .expect("the built-in list_files registers once");
+    registry
+        .register(Box::new(ReadFile))
+        .expect("the built-in read_file registers once");
+    registry
+        .register(Box::new(UnzipFile))
+        .expect("the built-in unzip_file registers once");
 
     registry
 }

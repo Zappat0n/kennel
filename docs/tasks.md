@@ -206,11 +206,14 @@ The next step is action. This version lets the model ask for a tool, runs the to
   calculator    Evaluate an arithmetic expression
   current_time  Current time in an IANA timezone
   http_fetch    Fetch an https URL and report its status, content type and size
+  list_files    List the entries of a directory under the file root
+  read_file     Read a UTF-8 text file under the file root with line numbers
+  unzip_file    Extract a zip archive under the file root
   $ kennel tool run unknown --args '{}'; echo "exit=$?"
-  error: tool 'unknown' is not registered (available: calculator, current_time, http_fetch)
+  error: tool 'unknown' is not registered (available: calculator, current_time, http_fetch, list_files, read_file, unzip_file)
   exit=1
   ```
-  The listing grew to three tools at T-v02-05; the alignment and the typed unknown-name error are what this task proves.
+  The listing grew to three tools at T-v02-05 and to six at T-v04-05; the alignment and the typed unknown-name error are what this task proves.
 - **Mock:** registry construction rejects duplicate and empty names; lookup of an unknown name is a typed error; a tool outside the passed allowlist is not resolvable even when it is registered globally.
 - **Done:** both commands as above; one lookup path; nothing callable that the agent was not given.
 
