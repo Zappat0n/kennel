@@ -158,11 +158,11 @@ pub fn search(
     Ok(top.into_sorted())
 }
 
-/// The default retrieval path: one query, cosine first, keywords as the fallback.
+/// The auto rule for a caller that already holds a [`Readiness`] answer: cosine
+/// first, keywords only when a vector-ready corpus produced nothing.
 ///
-/// This is `kennel search`'s `--mode auto` policy in one place, so the
-/// `search_knowledge` tool answers with the same hits the CLI prints instead of
-/// re-deriving the three-way [`Readiness`] decision:
+/// This is `kennel search`'s `--mode auto` policy and the `search_knowledge`
+/// tool's, in one place, so the two cannot drift apart:
 ///
 /// - [`Readiness::Missing`] is [`RagError::MissingKnowledgeBase`], the answer
 ///   `corpus remove` and [`search`] give;
@@ -172,15 +172,20 @@ pub fn search(
 /// - [`Readiness::Ready`] runs [`search`] and, only when that produced nothing at
 ///   or above `min_score`, asks the other question with
 ///   [`super::keyword::search`] — does the chunk hold the caller's word.
-pub fn search_auto(
+///
+/// The decision is a parameter rather than a second [`readiness`] read here
+/// because `kennel search` must make it *before* it resolves config and builds the
+/// embedder: it asks once and passes the answer, instead of re-deriving the rule.
+pub fn search_ready(
     connection: &Connection,
     embedder: &Embedder,
     knowledge_base: &str,
+    readiness: &Readiness,
     query: &str,
     k: usize,
     min_score: f32,
 ) -> Result<Vec<Hit>, RagError> {
-    match readiness(connection, knowledge_base)? {
+    match readiness {
         Readiness::Missing => Err(RagError::MissingKnowledgeBase {
             name: knowledge_base.to_owned(),
         }),
@@ -195,6 +200,33 @@ pub fn search_auto(
             Ok(hits)
         }
     }
+}
+
+/// [`search_ready`] with the readiness question still to be asked: one query,
+/// cosine first, keywords as the fallback.
+///
+/// It asks [`readiness`] and hands the answer over, so a caller holding a
+/// connection and an embedder — the `search_knowledge` tool — answers with the
+/// same hits the CLI prints without re-deriving the three-way decision.
+pub fn search_auto(
+    connection: &Connection,
+    embedder: &Embedder,
+    knowledge_base: &str,
+    query: &str,
+    k: usize,
+    min_score: f32,
+) -> Result<Vec<Hit>, RagError> {
+    let readiness = readiness(connection, knowledge_base)?;
+
+    search_ready(
+        connection,
+        embedder,
+        knowledge_base,
+        &readiness,
+        query,
+        k,
+        min_score,
+    )
 }
 
 /// At most `k` hits, kept while the corpus streams past.

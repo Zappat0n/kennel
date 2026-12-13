@@ -385,6 +385,66 @@ fn an_unrelated_question_is_no_hits_and_the_answer_cites_nothing() {
     );
 }
 
+/// The tool's keyword-fallback branch: `sourdough Earth` embeds to `[0,0,1]`,
+/// while every ingested chunk is `[1,0,0]` (perigee) or `[0,1,0]` (everything
+/// else), so every cosine is 0 — below the 0.35 threshold, and the vector path
+/// returns nothing. A chunk holding one of the two query terms scores 0.5 on the
+/// keyword path, and `planets.csv` holds `Earth`, so the observation is keyword
+/// hits rather than `no hits`.
+#[test]
+fn the_tool_falls_back_to_keywords_when_no_vector_clears_the_threshold() {
+    let state = workspace();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let server = server(
+        Arc::clone(&requests),
+        r#"{"query":"sourdough Earth"}"#,
+        "Earth is the only known habitable world [planets.csv#1].",
+    );
+
+    ingest(&state, &server);
+
+    let asked = run(kennel_ask(&state, &server).args([
+        "Which planet is the only known habitable world?",
+        "--corpus",
+        "demo",
+    ]));
+
+    assert!(
+        asked.status.success(),
+        "exit: {} stderr: {}",
+        asked.status,
+        stderr(&asked)
+    );
+
+    let requests = requests.lock().expect("the request log reads").clone();
+
+    assert_eq!(
+        requests.len(),
+        2,
+        "the run made {} chat requests",
+        requests.len()
+    );
+
+    let observation = tool_observation(&requests[1]);
+
+    assert_ne!(observation, "no hits", "observation: {observation:?}");
+    assert!(
+        observation.contains("planets.csv#"),
+        "observation: {observation:?}"
+    );
+
+    // Every line is still `<document>#<ordinal>: <snippet>`: a keyword hit cites
+    // the same way a vector hit does.
+    for line in observation.lines() {
+        let citation = line
+            .split_once(": ")
+            .unwrap_or_else(|| panic!("no snippet after the citation: {line:?}"))
+            .0;
+
+        assert!(citation.contains('#'), "citation: {citation:?}");
+    }
+}
+
 /// `k` is the tool's own cut: the same call with `"k":1` returns one hit line.
 #[test]
 fn k_limits_the_tool_result_to_one_hit() {

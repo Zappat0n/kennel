@@ -1030,14 +1030,10 @@ fn corpus_remove(name: &str) -> ExitCode {
 /// alone, whether there is anything to rank and with which model: no state file and
 /// no such name are a missing knowledge base, matching `corpus remove`, and no
 /// pinned model or no embedded chunk is no hits. Only a ready corpus resolves the
-/// config (a missing key or base URL is exit 2, like `ask`) and embeds the query,
-/// so a no-key machine is never asked to resolve config for a question the state
-/// file already answers. When a ready corpus produces no hit at or above the
-/// threshold, [`rag::keyword::search`] ranks the same corpus by term coverage and
-/// those hits are printed instead — a rare exact word can sit in a chunk the query
-/// vector does not reach. An idle corpus is still no hits and no request: the
-/// fallback is for a near miss, not a way to change what an unembedded corpus
-/// means.
+/// config (a missing key or base URL is exit 2, like `ask`) and builds the
+/// embedder, so a no-key machine is never asked to resolve config for a question
+/// the state file already answers; having answered it, this hands the ready corpus
+/// to the shared auto rule, [`rag::search::search_ready`].
 ///
 /// `keyword` is the term-coverage path alone, on any corpus: no config is
 /// resolved, no key is needed and no request is made, so a corpus ingested before
@@ -1052,14 +1048,21 @@ fn search(query: &str, name: &str, k: usize, min_score: f32, mode: SearchMode) -
     };
 
     if mode == SearchMode::Keyword {
-        return run_keyword(&connection, name, query, k, min_score);
+        return match rag::keyword::search(&connection, name, query, k, min_score) {
+            Ok(hits) => emit_hits(&hits),
+            Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+        };
     }
 
-    match rag::search::readiness(&connection, name) {
-        Ok(rag::search::Readiness::Missing) => return missing_knowledge_base(name),
-        Ok(rag::search::Readiness::Idle) => return ExitCode::SUCCESS,
-        Ok(rag::search::Readiness::Ready(_)) => {}
+    let readiness = match rag::search::readiness(&connection, name) {
+        Ok(readiness) => readiness,
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    };
+
+    match &readiness {
+        rag::search::Readiness::Missing => return missing_knowledge_base(name),
+        rag::search::Readiness::Idle => return ExitCode::SUCCESS,
+        rag::search::Readiness::Ready(_) => {}
     }
 
     let embedder = match embedder_for(Overrides::default()) {
@@ -1067,31 +1070,15 @@ fn search(query: &str, name: &str, k: usize, min_score: f32, mode: SearchMode) -
         Err(code) => return code,
     };
 
-    let vectors = match rag::search(&connection, &embedder, name, query, k, min_score) {
-        Ok(hits) => hits,
-        Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
-    };
-
-    // The corpus is ready and every vector was below the threshold. The keyword
-    // path asks the other question — does the chunk hold the caller's word — so it
-    // runs only here, and only after the vector answer was empty.
-    if vectors.is_empty() {
-        return run_keyword(&connection, name, query, k, min_score);
-    }
-
-    emit_hits(&vectors)
-}
-
-/// The one keyword-run-and-render rule, shared by `--mode keyword` and the auto
-/// fallback, so both answer with the same hits and the same error exit.
-fn run_keyword(
-    connection: &Connection,
-    name: &str,
-    query: &str,
-    k: usize,
-    min_score: f32,
-) -> ExitCode {
-    match rag::keyword::search(connection, name, query, k, min_score) {
+    match rag::search::search_ready(
+        &connection,
+        &embedder,
+        name,
+        &readiness,
+        query,
+        k,
+        min_score,
+    ) {
         Ok(hits) => emit_hits(&hits),
         Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     }
