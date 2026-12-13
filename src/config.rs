@@ -12,9 +12,11 @@ use std::io;
 use serde::Deserialize;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_EMBEDDING_MODEL: &str = "text-embedding-3-small";
 pub const ENV_API_KEY: &str = "KENNEL_API_KEY";
 pub const ENV_BASE_URL: &str = "KENNEL_BASE_URL";
 pub const ENV_MODEL: &str = "KENNEL_MODEL";
+pub const ENV_EMBEDDING_MODEL: &str = "KENNEL_EMBEDDING_MODEL";
 pub const CONFIG_FILE: &str = "kennel.toml";
 
 const REDACTED: &str = "set (redacted)";
@@ -46,15 +48,33 @@ pub struct Overrides {
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    /// Set by `corpus add --embedding-model` only: every other command takes the
+    /// resolved embedding model from the environment, the file or the default.
+    pub embedding_model: Option<String>,
 }
 
 pub struct Config {
     pub base_url: String,
     pub model: String,
+    /// The model `corpus add` embeds with. A knowledge base pins the model it was
+    /// ingested with, so this is the default a new corpus starts from.
+    pub embedding_model: String,
     /// Read by the provider client, which puts it in the `Authorization`
     /// header. It must never reach a rendered value.
     pub api_key: String,
     pub api_key_source: Source,
+}
+
+/// The provider fields an embedding call reads, and nothing else.
+///
+/// It exists because those calls never name a chat model: `corpus add` and
+/// `search` resolve this, so a machine with a key and a base URL but no
+/// `KENNEL_MODEL` can still ingest and query. The key is carried and never
+/// rendered, matching [`Config`]; there is no `Debug` here for the same reason.
+pub struct EmbeddingConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub embedding_model: String,
 }
 
 impl fmt::Debug for Config {
@@ -62,6 +82,7 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("base_url", &self.base_url)
             .field("model", &self.model)
+            .field("embedding_model", &self.embedding_model)
             .field("api_key", &REDACTED)
             .field("api_key_source", &self.api_key_source)
             .finish()
@@ -98,6 +119,7 @@ struct FileProvider {
     api_key: Option<String>,
     base_url: Option<String>,
     model: Option<String>,
+    embedding_model: Option<String>,
 }
 
 /// Resolves every field independently. The API key is checked before the
@@ -115,16 +137,55 @@ pub fn resolve(overrides: Overrides) -> Result<Config, ConfigError> {
     let (model, _) =
         pick(overrides.model, ENV_MODEL, provider.model).ok_or(ConfigError::MissingModel)?;
 
-    let base_url = pick(overrides.base_url, ENV_BASE_URL, provider.base_url)
-        .map(|(value, _)| value)
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
-
     Ok(Config {
-        base_url,
+        base_url: resolve_base_url(overrides.base_url, provider.base_url),
         model,
+        embedding_model: resolve_embedding_model(
+            overrides.embedding_model,
+            provider.embedding_model,
+        ),
         api_key,
         api_key_source,
     })
+}
+
+/// Resolves only what an embedding call reads: base URL, key and embedding model.
+///
+/// The chat model is deliberately not one of them, so this never fails with
+/// [`ConfigError::MissingModel`] — `corpus add` and `search` embed and never chat,
+/// and a machine with no `KENNEL_MODEL` can still do both. Precedence per field is
+/// the same as [`resolve`]'s.
+pub fn resolve_embeddings(overrides: Overrides) -> Result<EmbeddingConfig, ConfigError> {
+    let _ = dotenvy::dotenv();
+
+    let provider = read_file()?.provider;
+
+    let (api_key, _) =
+        pick(overrides.api_key, ENV_API_KEY, provider.api_key).ok_or(ConfigError::MissingKey)?;
+
+    Ok(EmbeddingConfig {
+        base_url: resolve_base_url(overrides.base_url, provider.base_url),
+        api_key,
+        embedding_model: resolve_embedding_model(
+            overrides.embedding_model,
+            provider.embedding_model,
+        ),
+    })
+}
+
+/// The base URL, from the flag, the environment, the file or the default. One
+/// home for that precedence: [`resolve`] and [`resolve_embeddings`] both use it.
+fn resolve_base_url(flag: Option<String>, file: Option<String>) -> String {
+    pick(flag, ENV_BASE_URL, file)
+        .map(|(value, _)| value)
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned())
+}
+
+/// The embedding model, with the same four-step precedence as the base URL.
+fn resolve_embedding_model(flag: Option<String>, file: Option<String>) -> String {
+    pick(flag, ENV_EMBEDDING_MODEL, file)
+        .map(|(value, _)| value)
+        .unwrap_or_else(|| DEFAULT_EMBEDDING_MODEL.to_owned())
 }
 
 fn read_file() -> Result<FileConfig, ConfigError> {
@@ -176,6 +237,7 @@ mod tests {
         let config = Config {
             base_url: DEFAULT_BASE_URL.to_owned(),
             model: "gpt-4.1-mini".to_owned(),
+            embedding_model: DEFAULT_EMBEDDING_MODEL.to_owned(),
             api_key: "sk-test-DO-NOT-PRINT-0123456789".to_owned(),
             api_key_source: Source::Env(ENV_API_KEY),
         };

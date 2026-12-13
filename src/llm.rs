@@ -22,7 +22,6 @@ use crate::context::{ContentItem, MessageRole};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const SESSION_HEADER: &str = "x-opencode-session";
-const MAX_BODY_CHARS: usize = 300;
 const USER_AGENT_VALUE: &str = concat!("kennel/", env!("CARGO_PKG_VERSION"));
 
 /// One id for the whole process.
@@ -236,6 +235,20 @@ impl LlmClient {
         };
 
         let status = response.status().as_u16();
+
+        if !(200..300).contains(&status) {
+            let body = match crate::text::error_body(response) {
+                Ok(body) => body,
+                Err(error) => {
+                    return LlmResponse::failed(ProviderError::Network {
+                        message: error.to_string(),
+                    });
+                }
+            };
+
+            return LlmResponse::failed(classify(status, &body));
+        }
+
         let body = match response.text() {
             Ok(body) => body,
             Err(error) => {
@@ -244,10 +257,6 @@ impl LlmClient {
                 });
             }
         };
-
-        if !(200..300).contains(&status) {
-            return LlmResponse::failed(classify(status, &body));
-        }
 
         parse_success(&body)
     }
@@ -368,7 +377,7 @@ pub(crate) fn parse_completion(value: Value) -> LlmResponse {
 }
 
 fn classify(status: u16, body: &str) -> ProviderError {
-    let message = summarize(body);
+    let message = crate::text::error_summary(body);
 
     match status {
         401 | 403 => ProviderError::Auth { status, message },
@@ -387,26 +396,4 @@ fn mentions_context_limit(body: &str) -> bool {
     ["context", "too long", "maximum"]
         .iter()
         .any(|needle| lower.contains(needle))
-}
-
-/// Whitespace is collapsed so a multi-line provider body stays one line, and
-/// the result is capped so an HTML error page cannot flood the terminal.
-fn summarize(body: &str) -> String {
-    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-
-    if flat.is_empty() {
-        return "empty response body".to_owned();
-    }
-
-    truncate(&flat)
-}
-
-fn truncate(text: &str) -> String {
-    if text.chars().count() <= MAX_BODY_CHARS {
-        return text.to_owned();
-    }
-
-    let mut truncated: String = text.chars().take(MAX_BODY_CHARS - 1).collect();
-    truncated.push('…');
-    truncated
 }

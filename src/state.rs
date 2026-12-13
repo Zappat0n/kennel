@@ -105,11 +105,12 @@ pub fn path() -> Result<PathBuf, StateError> {
 ///
 /// Every open applies the pragmas ADR 0003 fixes — the busy timeout first, then
 /// WAL, `synchronous=NORMAL` and `foreign_keys=ON` — and then the corpus schema,
-/// which is idempotent. The timeout comes first because the WAL conversion takes
-/// an exclusive lock: applied afterwards, a concurrent writer would make the
-/// conversion fail immediately instead of waiting. `foreign_keys=ON` is per
-/// connection, so it is not a property the file carries; without it
-/// `corpus remove` would not cascade.
+/// which is idempotent, and its in-place migration, which adds the embedding
+/// columns a v0.4-01 file lacks (ADR 0006). The timeout comes first because the
+/// WAL conversion takes an exclusive lock: applied afterwards, a concurrent
+/// writer would make the conversion fail immediately instead of waiting.
+/// `foreign_keys=ON` is per connection, so it is not a property the file
+/// carries; without it `corpus remove` would not cascade.
 pub fn open() -> Result<Connection, StateError> {
     let dir = state_dir()?;
 
@@ -135,6 +136,11 @@ pub fn open() -> Result<Connection, StateError> {
         })?;
 
     crate::rag::store::init(&connection).map_err(|source| StateError::Schema {
+        path: path.clone(),
+        source,
+    })?;
+
+    crate::rag::store::migrate(&connection).map_err(|source| StateError::Schema {
         path: path.clone(),
         source,
     })?;

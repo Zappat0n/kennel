@@ -62,6 +62,10 @@ fn defaults_apply_when_nothing_is_configured() {
         "env model missing: {stdout:?}"
     );
     assert!(
+        stdout.contains("embedding text-embedding-3-small\n"),
+        "default embedding model missing: {stdout:?}"
+    );
+    assert!(
         stdout.contains("source    KENNEL_API_KEY\n"),
         "env source missing: {stdout:?}"
     );
@@ -72,7 +76,7 @@ fn file_overrides_the_defaults() {
     let dir = workspace();
     write_config(
         dir.path(),
-        "[provider]\napi_key = \"sk-file-key\"\nbase_url = \"https://file.example/v1\"\nmodel = \"file-model\"\n",
+        "[provider]\napi_key = \"sk-file-key\"\nbase_url = \"https://file.example/v1\"\nmodel = \"file-model\"\nembedding_model = \"file-embedding\"\n",
     );
 
     let output = run(&mut kennel(&dir));
@@ -86,6 +90,10 @@ fn file_overrides_the_defaults() {
     assert!(
         stdout.contains("model     file-model\n"),
         "file model missing: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("embedding file-embedding\n"),
+        "file embedding model missing: {stdout:?}"
     );
     assert!(
         stdout.contains("source    kennel.toml\n"),
