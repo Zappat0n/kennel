@@ -16,6 +16,10 @@
 //!
 //! A cut snippet is 160 characters, the last of them `…`; whitespace collapses to
 //! single spaces so a citation stays one terminal line.
+//!
+//! The keyword path ([`super::keyword`]) reuses this module's [`Hit`], its
+//! threshold, its `k` and its [`order`], so the two modes cannot drift into two
+//! query contracts; only the score and the snippet's anchor differ.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -160,20 +164,20 @@ pub fn search(
 /// hit still kept — the one a better hit replaces. Draining and sorting it with the
 /// same comparator is what makes the printed order identical to the naive
 /// "score every chunk, sort, truncate" it replaces.
-struct TopHits {
+pub(super) struct TopHits {
     k: usize,
     heap: BinaryHeap<Ranked>,
 }
 
 impl TopHits {
-    fn new(k: usize) -> Self {
+    pub(super) fn new(k: usize) -> Self {
         TopHits {
             k,
             heap: BinaryHeap::new(),
         }
     }
 
-    fn push(&mut self, hit: Hit) {
+    pub(super) fn push(&mut self, hit: Hit) {
         if self.k == 0 {
             return;
         }
@@ -190,14 +194,13 @@ impl TopHits {
         }
     }
 
-    fn into_sorted(self) -> Vec<Hit> {
+    pub(super) fn into_sorted(self) -> Vec<Hit> {
         let mut hits: Vec<Hit> = self.heap.into_iter().map(|ranked| ranked.0).collect();
         hits.sort_by(order);
 
         hits
     }
 }
-
 /// A [`Hit`] with the total order [`order`] gives it, so it can live in a heap.
 ///
 /// `Hit` holds an `f32` and so cannot be `Ord` itself; the wrapper's whole job is
@@ -227,7 +230,7 @@ impl Ord for Ranked {
 /// repeated query over an unchanged corpus could print the same lines in another
 /// order. A NaN score cannot occur (cosine returns a number, at worst `0.0`), so
 /// the fallback is only there to keep the comparator total.
-fn order(left: &Hit, right: &Hit) -> Ordering {
+pub(super) fn order(left: &Hit, right: &Hit) -> Ordering {
     right
         .score
         .partial_cmp(&left.score)

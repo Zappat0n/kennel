@@ -74,7 +74,22 @@ enum Command {
         corpus: String,
         k: usize,
         min_score: f32,
+        mode: SearchMode,
     },
+}
+
+/// Which retrieval path `kennel search` takes.
+///
+/// `Auto` is the cosine path, with the keyword path as a fallback for the one case
+/// it answers better: a vector-ready corpus that produced no hit at or above the
+/// threshold. A corpus with nothing to rank — no pinned model or no vector — stays
+/// the no-op it was at T-v04-02 rather than becoming a keyword answer, because the
+/// fallback exists for a near miss, not to change what an idle corpus means.
+/// `Keyword` is the term-coverage path alone: any corpus, no config, no request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchMode {
+    Auto,
+    Keyword,
 }
 
 /// The MCP server one run is given. `name` defaults to the command's derived
@@ -187,7 +202,8 @@ fn main() -> ExitCode {
             corpus,
             k,
             min_score,
-        } => search(&query, &corpus, k, min_score),
+            mode,
+        } => search(&query, &corpus, k, min_score, mode),
     }
 }
 
@@ -535,7 +551,7 @@ fn parse_corpus_add(args: &[String]) -> Command {
     }
 }
 
-/// `search "<query>" --corpus <name> [--k N] [--min-score F]`.
+/// `search "<query>" --corpus <name> [--k N] [--min-score F] [--mode auto|keyword]`.
 ///
 /// The query is every non-flag word, so an unquoted query works as well as a
 /// quoted one and flags may sit on either side of it, matching `ask`. `--corpus`
@@ -544,12 +560,14 @@ fn parse_corpus_add(args: &[String]) -> Command {
 /// the state file or the provider is touched, and an empty query is refused
 /// rather than embedded. A blank `--corpus` value is refused for the same reason
 /// `corpus add` refuses a blank `--name`: it would be a knowledge base nothing can
-/// cite.
+/// cite. `--mode` takes exactly `auto` (the default) or `keyword`; anything else,
+/// including a missing value, is a usage error.
 fn parse_search(args: &[String]) -> Command {
     let mut words: Vec<&str> = Vec::new();
     let mut corpus: Option<String> = None;
     let mut k = rag::DEFAULT_K;
     let mut min_score = rag::DEFAULT_MIN_SCORE;
+    let mut mode = SearchMode::Auto;
     let mut rest = args.iter();
 
     while let Some(arg) = rest.next() {
@@ -564,6 +582,11 @@ fn parse_search(args: &[String]) -> Command {
             },
             "--min-score" => match rest.next().and_then(|value| value.parse::<f32>().ok()) {
                 Some(value) if (0.0..=1.0).contains(&value) => min_score = value,
+                _ => return Command::Usage,
+            },
+            "--mode" => match rest.next().map(String::as_str) {
+                Some("auto") => mode = SearchMode::Auto,
+                Some("keyword") => mode = SearchMode::Keyword,
                 _ => return Command::Usage,
             },
             other if other.starts_with('-') => return Command::Usage,
@@ -586,6 +609,7 @@ fn parse_search(args: &[String]) -> Command {
         corpus,
         k,
         min_score,
+        mode,
     }
 }
 
@@ -944,24 +968,42 @@ fn corpus_remove(name: &str) -> ExitCode {
     }
 }
 
-/// `search "<query>" --corpus <name>`: the top-k chunks of one knowledge base by
-/// cosine, one line each. The query is embedded with the model the corpus was
-/// ingested with, so the config's default only matters for a corpus that has
-/// none yet.
+/// `search "<query>" --corpus <name> [--mode auto|keyword]`: the top-k chunks of
+/// one knowledge base, one line each.
 ///
-/// [`rag::search::readiness`] answers, from the state file alone, whether there is
-/// anything to rank and with which model: no state file and no such name are a
-/// missing knowledge base, matching `corpus remove`, and no pinned model or no
-/// embedded chunk is no hits. Only a ready corpus resolves the config (a missing
-/// key or base URL is exit 2, like `ask`) and embeds the query, so a no-key
-/// machine is never asked to resolve config for a question the state file already
-/// answers. No hits is a successful answer that prints nothing at all.
-fn search(query: &str, name: &str, k: usize, min_score: f32) -> ExitCode {
+/// `auto`, the default, is the cosine path: the query is embedded with the model
+/// the corpus was ingested with, so the config's default only matters for a corpus
+/// that has none yet. [`rag::search::readiness`] answers, from the state file
+/// alone, whether there is anything to rank and with which model: no state file and
+/// no such name are a missing knowledge base, matching `corpus remove`, and no
+/// pinned model or no embedded chunk is no hits. Only a ready corpus resolves the
+/// config (a missing key or base URL is exit 2, like `ask`) and embeds the query,
+/// so a no-key machine is never asked to resolve config for a question the state
+/// file already answers. When a ready corpus produces no hit at or above the
+/// threshold, [`rag::keyword::search`] ranks the same corpus by term coverage and
+/// those hits are printed instead — a rare exact word can sit in a chunk the query
+/// vector does not reach. An idle corpus is still no hits and no request: the
+/// fallback is for a near miss, not a way to change what an unembedded corpus
+/// means.
+///
+/// `keyword` is the term-coverage path alone, on any corpus: no config is
+/// resolved, no key is needed and no request is made, so a corpus ingested before
+/// embeddings existed can be queried offline. Both modes share `--k`,
+/// `--min-score`, the comparator and [`render_hits`], so one query contract
+/// decides both. No hits is a successful answer that prints nothing at all.
+fn search(query: &str, name: &str, k: usize, min_score: f32, mode: SearchMode) -> ExitCode {
     let connection = match open_state_if_present() {
         Ok(Some(connection)) => connection,
         Ok(None) => return missing_knowledge_base(name),
         Err(code) => return code,
     };
+
+    if mode == SearchMode::Keyword {
+        return match rag::keyword::search(&connection, name, query, k, min_score) {
+            Ok(hits) => emit_hits(&hits),
+            Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+        };
+    }
 
     match rag::search::readiness(&connection, name) {
         Ok(rag::search::Readiness::Missing) => return missing_knowledge_base(name),
@@ -975,12 +1017,28 @@ fn search(query: &str, name: &str, k: usize, min_score: f32) -> ExitCode {
         Err(code) => return code,
     };
 
-    let hits = match rag::search(&connection, &embedder, name, query, k, min_score) {
+    let vectors = match rag::search(&connection, &embedder, name, query, k, min_score) {
         Ok(hits) => hits,
         Err(error) => return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     };
 
-    let rendered = render_hits(&hits);
+    // The corpus is ready and every vector was below the threshold. The keyword
+    // path asks the other question — does the chunk hold the caller's word — so it
+    // runs only here, and only after the vector answer was empty.
+    if vectors.is_empty() {
+        return match rag::keyword::search(&connection, name, query, k, min_score) {
+            Ok(hits) => emit_hits(&hits),
+            Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+        };
+    }
+
+    emit_hits(&vectors)
+}
+
+/// The one rendering rule for both search modes: one line per hit, and nothing at
+/// all when there is none.
+fn emit_hits(hits: &[Hit]) -> ExitCode {
+    let rendered = render_hits(hits);
 
     if rendered.is_empty() {
         return ExitCode::SUCCESS;

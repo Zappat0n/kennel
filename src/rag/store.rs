@@ -82,6 +82,14 @@ pub struct StoredChunk {
     pub embedding: Vec<u8>,
 }
 
+/// One chunk's citation and text, without its vector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextChunk {
+    pub document: String,
+    pub ordinal: i64,
+    pub text: String,
+}
+
 pub fn init(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(SCHEMA)
 }
@@ -273,6 +281,38 @@ pub fn each_embedded_chunk(
             ordinal: row.get(1)?,
             text: row.get(2)?,
             embedding: row.get(3)?,
+        });
+    }
+
+    Ok(())
+}
+
+/// Visits every chunk of one knowledge base, vector or not, row by row.
+///
+/// This is the keyword path's read: it needs the text of every chunk, including
+/// the ones a failed or skipped embedding left with a `NULL` vector, so the
+/// statement has no embedding predicate. The rows stream in citation order —
+/// document path, then ordinal — but the caller does not rely on that, because the
+/// ranking is the shared comparator's.
+pub fn each_chunk(
+    connection: &Connection,
+    knowledge_base: &str,
+    mut visit: impl FnMut(TextChunk),
+) -> rusqlite::Result<()> {
+    let mut statement = connection.prepare(
+        "SELECT d.path, c.ordinal, c.text
+           FROM chunks c
+           JOIN documents d ON c.document_id = d.id
+          WHERE d.kb = ?1",
+    )?;
+
+    let mut rows = statement.query(params![knowledge_base])?;
+
+    while let Some(row) = rows.next()? {
+        visit(TextChunk {
+            document: row.get(0)?,
+            ordinal: row.get(1)?,
+            text: row.get(2)?,
         });
     }
 
