@@ -1,10 +1,12 @@
 //! End-to-end checks of `kennel search`: embedding, cosine ranking, the
-//! threshold, the top-k cut, the citation format and the batch cap.
+//! threshold, the top-k cut, the citation format, the batch cap and the keyword
+//! mode with its automatic fallback.
 //!
 //! Every child runs from the repository root with its own `KENNEL_STATE_DIR` and
 //! is pointed at a stub `/embeddings` endpoint whose vectors are a function of
 //! the input text, so the ranking is fixed by this file rather than by a real
-//! provider. No test needs a key or a network.
+//! provider. No test needs a key or a network; the keyword tests go further and
+//! assert that no request is made at all.
 
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
@@ -357,6 +359,166 @@ fn an_unrelated_query_prints_nothing_and_exits_0() {
     assert!(searched.status.success(), "exit: {}", searched.status);
     assert_eq!(stdout(&searched), "");
     assert_eq!(stderr(&searched), "");
+}
+
+/// `--mode keyword` answers from the chunk text alone: one exact line, with the
+/// sentence that holds the term, and no embedding request for the query.
+#[test]
+fn keyword_mode_prints_the_matching_chunk_without_an_embedding_request() {
+    let state = workspace();
+    let add_server = stub(None);
+    ingest(&state, &add_server);
+
+    let mut server = mockito::Server::new();
+    let query = server.mock("POST", "/embeddings").expect(0).create();
+
+    let searched = run(kennel(&state, &server)
+        .args(["search", "perigee", "--corpus", "demo", "--mode", "keyword"]));
+
+    query.assert();
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(
+        stdout(&searched),
+        "1.00  perigee.txt#1  The Moon's perigee is 356,500 km.\n"
+    );
+    assert_eq!(stderr(&searched), "");
+}
+
+/// Keyword mode resolves no config at all, so a corpus ingested before embeddings
+/// existed — no model, no vectors — answers offline. The stub's URL is set and no
+/// key is: a request would be both visible and impossible.
+#[test]
+fn keyword_mode_needs_no_provider_and_queries_a_legacy_corpus() {
+    let state = workspace();
+    write_v0_4_01_state(&state);
+
+    let mut server = mockito::Server::new();
+    let mock = server.mock("POST", "/embeddings").expect(0).create();
+
+    let searched = run(kennel_without_provider(&state)
+        .env("KENNEL_BASE_URL", server.url())
+        .args(["search", "before", "--corpus", "old", "--mode", "keyword"]));
+
+    mock.assert();
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(
+        stdout(&searched),
+        "1.00  notes.md#1  text from before embeddings\n"
+    );
+    assert_eq!(stderr(&searched), "");
+}
+
+/// The fallback fires for a vector-ready corpus whose every score is below the
+/// threshold. `Earth` is in `orbit.txt`, but `vector_for` gives the query
+/// `[0, -1, 0]`, which scores negative against every stored vector — so only the
+/// keyword path can answer.
+#[test]
+fn auto_falls_back_to_keywords_when_no_vector_clears_the_threshold() {
+    let state = workspace();
+    let server = stub(None);
+    ingest(&state, &server);
+
+    let searched = run(kennel(&state, &server).args(["search", "Earth", "--corpus", "demo"]));
+
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(
+        stdout(&searched),
+        "1.00  orbit.txt#1  The Moon orbits Earth.\n"
+    );
+    assert_eq!(stderr(&searched), "");
+}
+
+/// A vector hit means the fallback does not run. `orbits` ranks two chunks on
+/// cosine (1.00 and 0.86) while only one chunk holds the word, so the two printed
+/// lines can only be the vector answer.
+#[test]
+fn auto_does_not_fall_back_when_a_vector_hit_exists() {
+    let state = workspace();
+    let server = stub(None);
+    ingest(&state, &server);
+
+    let searched = run(kennel(&state, &server).args(["search", "orbits", "--corpus", "demo"]));
+
+    assert!(searched.status.success(), "exit: {}", searched.status);
+    assert_eq!(
+        stdout(&searched),
+        "1.00  orbit.txt#1    The Moon orbits Earth.\n\
+         0.86  perigee.txt#1  The Moon's perigee is 356,500 km.\n"
+    );
+    assert_eq!(stderr(&searched), "");
+}
+
+/// Covered terms are the score, so two of three chunks are half-covered by a
+/// two-word query and `--k`/`--min-score` cut exactly as they do on cosine: the
+/// same tie order, the same threshold, one contract for both modes.
+#[test]
+fn keyword_mode_applies_k_and_min_score() {
+    let state = workspace();
+    let server = stub(None);
+    ingest(&state, &server);
+
+    let partial = run(kennel(&state, &server).args([
+        "search",
+        "Moon yellow",
+        "--corpus",
+        "demo",
+        "--mode",
+        "keyword",
+    ]));
+
+    assert!(partial.status.success(), "exit: {}", partial.status);
+    assert_eq!(
+        stdout(&partial),
+        "0.50  fruit.txt#1    Bananas are yellow.\n\
+         0.50  orbit.txt#1    The Moon orbits Earth.\n\
+         0.50  perigee.txt#1  The Moon's perigee is 356,500 km.\n"
+    );
+
+    let truncated = run(kennel(&state, &server).args([
+        "search", "Moon", "--corpus", "demo", "--mode", "keyword", "--k", "1",
+    ]));
+
+    assert!(truncated.status.success(), "exit: {}", truncated.status);
+    assert_eq!(
+        stdout(&truncated),
+        "1.00  orbit.txt#1  The Moon orbits Earth.\n"
+    );
+
+    let cut = run(kennel(&state, &server).args([
+        "search",
+        "Moon yellow",
+        "--corpus",
+        "demo",
+        "--mode",
+        "keyword",
+        "--min-score",
+        "0.6",
+    ]));
+
+    assert!(cut.status.success(), "exit: {}", cut.status);
+    assert_eq!(stdout(&cut), "");
+    assert_eq!(stderr(&cut), "");
+}
+
+/// Keyword mode shares the missing-corpus answer, and reaches it with no provider
+/// configured: the name is read from the state path, not from the config.
+#[test]
+fn a_missing_corpus_in_keyword_mode_is_the_same_error() {
+    let state = workspace();
+
+    let searched = run(kennel_without_provider(&state)
+        .args(["search", "moon", "--corpus", "ghost", "--mode", "keyword"]));
+
+    assert_eq!(searched.status.code(), Some(1), "exit: {}", searched.status);
+    assert_eq!(stdout(&searched), "");
+    assert_eq!(
+        stderr(&searched),
+        "error: knowledge base 'ghost' does not exist\n"
+    );
+    assert!(
+        !state_file(&state).exists(),
+        "a missing corpus in keyword mode created a state file"
+    );
 }
 
 /// `search` shares `corpus remove`'s policy: a name that cannot exist is an error
@@ -728,7 +890,7 @@ fn usage_errors_exit_2_with_the_usage_line() {
     let state = workspace();
     let server = stub(None);
 
-    let cases: [&[&str]; 8] = [
+    let cases: [&[&str]; 11] = [
         &["search", "--corpus", "demo"],
         &["search", "moon"],
         &["search", "moon", "--corpus", "demo", "--k", "0"],
@@ -736,7 +898,10 @@ fn usage_errors_exit_2_with_the_usage_line() {
         &["search", "moon", "--corpus", "demo", "--min-score", "1.5"],
         &["search", "moon", "--corpus", "demo", "--min-score", "high"],
         &["search", "moon", "--corpus", "demo", "--bogus"],
-        &["search", "moon", "--corpus", ""],
+        &["search", "moon", "--corpus", "", "--mode", "keyword"],
+        &["search", "moon", "--corpus", "demo", "--mode", "vector"],
+        &["search", "moon", "--corpus", "demo", "--mode", ""],
+        &["search", "moon", "--corpus", "demo", "--mode"],
     ];
 
     for args in cases {

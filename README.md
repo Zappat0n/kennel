@@ -2,7 +2,7 @@
 
 Self-hosted Rust framework for building an AI agent, and — from v0.8 — an operations platform for running it. One binary, one SQLite file, designed for a 2 GB VPS with remote LLM APIs.
 
-**Status: v0.1–v0.3 implemented on disk; v0.4 in progress; CI has not run since T-v01-02.** Each task's `Do`, `Proof` and `Mock` — including the exact output every command prints — live in [`docs/tasks.md`](docs/tasks.md). The rebuild is incremental and vertical: each version ends in a command whose real output is the proof.
+**Status: v0.1–v0.3 implemented on disk; v0.4 in progress; CI has not run since T-v01-02.** Each task's `Do`, `Proof` and `Mock` — including the exact output every command prints — live in [`docs/tasks.md`](docs/tasks.md). The rebuild is incremental and vertical: each version ends in a command whose real output is the proof. `kennel search` ranks a corpus by cosine and falls back to keyword term coverage, selectable with `--mode auto|keyword`; T-v04-03 is that fallback, and the SQLite FTS5 form replaces its in-memory index at v0.8.
 
 - `docs/prd.md` — problem, users, principles, domain model, functional and non-functional requirements, the release order, resolved decisions
 - `docs/tasks.md` — the plan: one task per PR, each with `Reqs`, `Do`, `Proof`, `Mock` and `Done`; version gates

@@ -4,9 +4,10 @@
 //! (or PDF, ADR 0005), split into fixed-size overlapping windows ([`chunk`]) and
 //! stored in the CLI state file ([`state::open`]). T-v04-02 adds the vectors:
 //! [`add`] embeds every window through [`embed`] and stores the vector beside the
-//! chunk, and [`search`] embeds one query and ranks the corpus by cosine. The
-//! keyword fallback of FR-703 is T-v04-03, and the agent-facing `search_knowledge`
-//! tool is T-v04-04.
+//! chunk, and [`search`] embeds one query and ranks the corpus by cosine. T-v04-03
+//! adds the keyword fallback of FR-703 ([`keyword`]): the same hits, threshold and
+//! ordering over term coverage, built in memory and needing no provider. The
+//! agent-facing `search_knowledge` tool is T-v04-04.
 //!
 //! A corpus is identified by its name. Every document is keyed by its path
 //! **relative to the corpus root**, so a document ingested from
@@ -22,6 +23,7 @@
 pub mod chunk;
 pub mod embed;
 pub mod extract;
+pub mod keyword;
 pub mod search;
 pub mod store;
 
