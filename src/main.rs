@@ -710,6 +710,10 @@ fn tool_run(name: &str, args: &str, mcp: Option<McpSpec>) -> ExitCode {
     let context = ExecutionContext::new(new_run_id());
 
     match registry.run(name, &context, &parsed) {
+        // An empty result is "nothing to print", not an empty line: an empty
+        // file and an empty directory both answer with no output at all, the
+        // same way `tools list` answers with none.
+        Ok(result) if result.is_empty() => ExitCode::SUCCESS,
         Ok(result) => emit(io::stdout(), &result, ExitCode::SUCCESS),
         Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
     }

@@ -287,7 +287,10 @@ fn a_cited_answer_names_the_chunk_the_tool_returned() {
             "calculator",
             "current_time",
             "http_fetch",
-            "search_knowledge"
+            "list_files",
+            "read_file",
+            "search_knowledge",
+            "unzip_file"
         ]
     );
     assert!(

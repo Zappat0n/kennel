@@ -16,7 +16,7 @@ One binary crate. Modules appear as the versions need them; nothing is created b
 |---|---|---|
 | `config` | v0.1 | environment, key, base URL, model; redaction |
 | `provider` | v0.1 → v0.3 | HTTP chat call; later `LlmRequest`/`LlmResponse` and message assembly |
-| `tools` | v0.2 → v0.4 | definitions, schema generation, registry, built-ins, the run-scoped `search_knowledge`, MCP adapter |
+| `tools` | v0.2 → v0.4 | definitions, schema generation, registry, built-ins, the three confined file tools, the run-scoped `search_knowledge`, MCP adapter |
 | `context` | v0.3 | content items, events, `ExecutionContext`, fold |
 | `agent` | v0.3 | `run`/`step`/`think`/`act`, structured output |
 | `rag` | v0.4 | ingest, chunk, embed through `/embeddings`, cosine search (`kennel search` and the `search_knowledge` tool's default path), keyword fallback, citations |
@@ -51,6 +51,10 @@ main ──▶ platform serve | CLI subcommands
 `platform` may use any module. No module may use `platform`. This is the one boundary that must hold from the first platform commit, because it is what keeps the agent testable without a server.
 
 **The split happens at v0.8, not before** (ADR 0002): the modules that have become the framework move to crates by capability, and `platform` stays an application. Until then there is one `Cargo.toml` and one `src/`.
+
+### File-tool root
+
+`tools::files` is the single place the file tools' root is resolved: one root per call, canonicalized per call, and no CLI flag anywhere in the binary. What follows from resolving it from the process rather than from an operator argument is the blast radius, and the decision is to keep it: with no override set, the root is whatever the process can already reach, so a run started inside a directory reads that directory — a `.env`, a state file placed in the tree, the project's source — through `read_file`, and `unzip_file` writes there, because the write tool is offered to the agent loop in every run, ungated. Confining a run today is the operator's `KENNEL_FILE_ROOT`, and that is the whole of the control. The opt-in approval prompt (T-v04-06) is the first point at which a run can be made to ask before `unzip_file` writes — `--approve` names the tool it should stop on — but it gates nothing by default, so a run that names no tools still writes, and the exposure is the operator's to narrow rather than the tool's to refuse.
 
 ## 2. Planned, by version
 

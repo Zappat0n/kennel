@@ -58,9 +58,11 @@ fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).expect("stderr is not UTF-8")
 }
 
-/// The run's tool definitions in registry order: every built-in first, then the
-/// server's tools by name. The parameters are the stub's `inputSchema` verbatim,
-/// including `x-kennel-passthrough`, which no `schemars` derive emits.
+/// The run's tool definitions in registry order — name order, so the built-ins
+/// and the server's tools interleave alphabetically (`list_files` sorts before
+/// `mcp:stub:add`, `read_file` after it). The parameters are the stub's
+/// `inputSchema` verbatim, including `x-kennel-passthrough`, which no `schemars`
+/// derive emits.
 fn expected_tools() -> Value {
     let mut tools = kennel::tools::registry().definitions();
 
@@ -95,6 +97,17 @@ fn expected_tools() -> Value {
             },
         },
     }));
+
+    tools.sort_by(|left, right| {
+        let name = |definition: &Value| {
+            definition["function"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+
+        name(left).cmp(&name(right))
+    });
 
     Value::Array(tools)
 }
