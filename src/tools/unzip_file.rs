@@ -14,14 +14,17 @@
 //! 6. only then is the destination created and each entry extracted, with the
 //!    per-entry read bounded to one byte past the cap and the actual bytes
 //!    counted against both caps, so a header that lies about its size cannot
-//!    bypass the declared check.
+//!    bypass the declared check;
+//! 7. a failure after the first byte was written undoes the call: the files it
+//!    wrote are removed, then the directories it created, deepest first, so the
+//!    root is left as it was found.
 //!
 //! Directory entries are validated like any other name and produce no output
 //! line; a file's parents are created as needed. The output is one relative path
 //! per extracted file, in archive order.
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use schemars::JsonSchema;
@@ -143,9 +146,19 @@ impl Tool for UnzipFile {
             }
         }
 
-        files::create_dir(&root, &destination)?;
+        let mut rollback = Rollback::default();
+        rollback.record_missing(&destination);
 
-        extract(&mut archive, &root, &entries, &path)
+        let extracted = extract(
+            &mut archive,
+            &root,
+            &destination,
+            &entries,
+            &path,
+            &mut rollback,
+        );
+
+        extracted.map_err(|error| rollback.undo(error, &root))
     }
 }
 
@@ -208,14 +221,20 @@ fn inspect(
     Ok(entries)
 }
 
-/// Pass two: read each entry with a bounded reader and write it, counting the
-/// bytes that actually arrive as well as the ones the header declared.
+/// Pass two: create the destination, then read each entry with a bounded reader
+/// and write it, counting the bytes that actually arrive as well as the ones the
+/// header declared. Everything it creates is recorded in `rollback` before it is
+/// touched, so a failure part-way leaves nothing behind.
 fn extract(
     archive: &mut ZipArchive<fs::File>,
     root: &Path,
+    destination: &Path,
     entries: &[Entry],
     path: &str,
+    rollback: &mut Rollback,
 ) -> Result<String, ToolError> {
+    files::create_dir(root, destination)?;
+
     let mut written = Vec::new();
     let mut actual_total = 0;
 
@@ -250,10 +269,16 @@ fn extract(
         actual_total = total_after(actual_total, actual, path)?;
 
         if let Some(parent) = inspected.target.parent() {
+            rollback.record_missing(parent);
+
             fs::create_dir_all(parent).map_err(|error| ToolError::Evaluation {
                 message: format!("cannot create '{}': {error}", files::display(root, parent)),
             })?;
         }
+
+        // Recorded before the write: a write that fails half-way still leaves a
+        // file behind, and it is this call's to remove.
+        rollback.record_file(&inspected.target);
 
         fs::write(&inspected.target, &bytes).map_err(|error| ToolError::Evaluation {
             message: format!(
@@ -266,6 +291,106 @@ fn extract(
     }
 
     Ok(written.join("\n"))
+}
+
+/// What one call created, so a failure after the first write can be undone.
+///
+/// Nothing that existed before the call is ever recorded here: every file was
+/// proved absent by pass one and every directory was absent when it was
+/// recorded, and each removal re-checks the path before touching it.
+#[derive(Default)]
+struct Rollback {
+    /// Files this call wrote, in the order it wrote them.
+    files: Vec<PathBuf>,
+    /// Directories this call created, in the order it recorded them. Removal
+    /// sorts them deepest first, because a directory can only go once the one
+    /// beneath it is empty and the destination is recorded before the parents
+    /// of the first entry.
+    directories: Vec<PathBuf>,
+}
+
+impl Rollback {
+    /// Records every missing ancestor of `directory`, without creating any of
+    /// them: the caller creates the chain and reports a failure itself, so a
+    /// chain that was only half created is still removed.
+    fn record_missing(&mut self, directory: &Path) {
+        let mut ancestor = directory;
+
+        while fs::symlink_metadata(ancestor).is_err() {
+            self.directories.push(ancestor.to_path_buf());
+
+            match ancestor.parent() {
+                Some(parent) => ancestor = parent,
+                None => return,
+            }
+        }
+    }
+
+    fn record_file(&mut self, target: &Path) {
+        self.files.push(target.to_path_buf());
+    }
+
+    /// Removes what this call created and returns the error that stopped it.
+    ///
+    /// The error that caused the failure is what the caller sees, whole and with
+    /// its type; a cleanup failure is appended to its message instead of
+    /// replacing it, because losing the cause to report the cleanup would hide
+    /// why the call failed in the first place.
+    fn undo(&self, error: ToolError, root: &Path) -> ToolError {
+        let mut failures = Vec::new();
+
+        for file in self.files.iter().rev() {
+            remove_created(root, file, &mut failures);
+        }
+
+        let mut directories: Vec<&PathBuf> = self.directories.iter().collect();
+        directories.sort_by_key(|directory| std::cmp::Reverse(directory.components().count()));
+
+        for directory in directories {
+            remove_created(root, directory, &mut failures);
+        }
+
+        if failures.is_empty() {
+            return error;
+        }
+
+        match error {
+            ToolError::Evaluation { message } => ToolError::Evaluation {
+                message: format!("{message}; rollback also failed: {}", failures.join("; ")),
+            },
+            other => other,
+        }
+    }
+}
+
+/// Removes one path this call created. A path that is already gone is skipped,
+/// and one that is now a symlink is left alone: neither is what this call wrote,
+/// and a removal never follows a link. A directory goes only when it is empty,
+/// so nothing this call did not create can be carried off with it.
+fn remove_created(root: &Path, path: &Path, failures: &mut Vec<String>) {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => return,
+    };
+
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+
+    let removed = if metadata.is_dir() {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    };
+
+    match removed {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => failures.push(format!(
+            "cannot remove '{}': {error}",
+            files::display(root, path)
+        )),
+    }
 }
 
 fn entry_at<'a>(

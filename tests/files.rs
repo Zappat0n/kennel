@@ -57,12 +57,20 @@ fn rooted() -> (TempDir, PathBuf) {
     (directory, root)
 }
 
-/// Writes a zip archive with the entries given, in that order.
+/// Writes a zip archive with the entries given, in that order. A name ending in
+/// `/` is a directory entry, written as one rather than as an empty file.
 fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
     let file = fs::File::create(path).expect("the test creates the archive");
     let mut writer = ZipWriter::new(file);
 
     for (name, bytes) in entries {
+        if name.ends_with('/') {
+            writer
+                .add_directory(*name, SimpleFileOptions::default())
+                .expect("the test starts a directory entry");
+            continue;
+        }
+
         writer
             .start_file(
                 *name,
@@ -73,6 +81,56 @@ fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
     }
 
     writer.finish().expect("the test finishes the archive");
+}
+
+/// Rewrites one entry's declared uncompressed size in the archive's central
+/// directory, leaving the stored bytes alone: the `zip` crate writes a truthful
+/// header, so an archive that understates an entry has to be doctored after the
+/// fact. `ZipArchive` bounds an entry's output by this field, so the doctored
+/// entry is the one that fails half way through a read.
+fn understate_declared_size(path: &Path, name: &str, declared: u32) {
+    let mut bytes = fs::read(path).expect("the test reads the archive back");
+
+    // The end-of-central-directory record is the last 22 bytes — the writer
+    // gives the archive no comment — and its central-directory offset field,
+    // 16 bytes in, points at the first central-directory header.
+    let end = bytes.len() - 22;
+    assert_eq!(
+        &bytes[end..end + 4],
+        b"PK\x05\x06",
+        "the archive ends with an end-of-central-directory record"
+    );
+    let mut offset = u32::from_le_bytes(
+        bytes[end + 16..end + 20]
+            .try_into()
+            .expect("the central-directory offset is four bytes"),
+    ) as usize;
+
+    while offset + 46 <= bytes.len() {
+        assert_eq!(
+            &bytes[offset..offset + 4],
+            b"PK\x01\x02",
+            "central-directory headers run back to back"
+        );
+
+        // The fixed header is 46 bytes and the uncompressed size sits 24 bytes
+        // into it. The name follows the header, then the extra field and the
+        // comment, and the next header follows those.
+        let name_length = u16::from_le_bytes([bytes[offset + 28], bytes[offset + 29]]) as usize;
+        let extra_length = u16::from_le_bytes([bytes[offset + 30], bytes[offset + 31]]) as usize;
+        let comment_length = u16::from_le_bytes([bytes[offset + 32], bytes[offset + 33]]) as usize;
+        let start = offset + 46;
+
+        if &bytes[start..start + name_length] == name.as_bytes() {
+            bytes[offset + 24..offset + 28].copy_from_slice(&declared.to_le_bytes());
+            fs::write(path, &bytes).expect("the test rewrites the archive");
+            return;
+        }
+
+        offset = start + name_length + extra_length + comment_length;
+    }
+
+    panic!("the archive has no central-directory entry named '{name}'");
 }
 
 /// The committed fixture archive, copied into `root` under the same relative
@@ -506,6 +564,42 @@ fn an_explicit_destination_extracts_there() {
 }
 
 #[test]
+fn an_archive_with_a_directory_entry_extracts_the_nested_file_and_prints_its_path() {
+    let (_directory, root) = rooted();
+    write_zip(
+        &root.join("nested.zip"),
+        &[
+            ("sub/", &b""[..]),
+            ("sub/deep.txt", b"deep\n"),
+            ("top.txt", b"top\n"),
+        ],
+    );
+
+    let output = kennel(
+        Some(&root),
+        &[
+            "tool",
+            "run",
+            "unzip_file",
+            "--args",
+            r#"{"path":"nested.zip","dest":"out1"}"#,
+        ],
+    );
+
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert_eq!(stdout(&output), "out1/sub/deep.txt\nout1/top.txt\n");
+    assert_eq!(stderr(&output), "");
+    assert_eq!(
+        fs::read_to_string(root.join("out1/sub/deep.txt")).expect("the nested file reads"),
+        "deep\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("out1/top.txt")).expect("the top-level file reads"),
+        "top\n"
+    );
+}
+
+#[test]
 fn a_second_extraction_refuses_to_overwrite_and_changes_nothing() {
     let (_directory, root) = rooted();
     copy_fixture_archive(&root);
@@ -686,6 +780,105 @@ fn an_archive_over_the_total_cap_is_refused_before_anything_is_written() {
     assert!(
         !root.join("total").exists(),
         "a file was written before the cap"
+    );
+}
+
+/// A two-entry archive whose second entry understates its own size: it clears
+/// every pass-one check and then fails half way through pass two, after the
+/// first entry — and its directory — are already on disk.
+fn write_understating_archive(path: &Path) {
+    let actual = vec![b'a'; 1024 * 1024];
+    write_zip(
+        path,
+        &[("sub/deep.txt", b"deep\n"), ("second.txt", &actual)],
+    );
+    understate_declared_size(path, "second.txt", 4);
+}
+
+#[test]
+fn a_failure_after_the_first_entry_was_written_rolls_the_call_back() {
+    let (_directory, root) = rooted();
+    let destination = root.join("out1");
+    fs::create_dir(&destination).expect("the test creates the destination");
+    fs::write(destination.join("keep.txt"), "keep\n")
+        .expect("the test writes a file the call did not make");
+
+    write_understating_archive(&root.join("lying.zip"));
+
+    let output = kennel(
+        Some(&root),
+        &[
+            "tool",
+            "run",
+            "unzip_file",
+            "--args",
+            r#"{"path":"lying.zip","dest":"out1"}"#,
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
+    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+    assert_eq!(
+        stderr(&output),
+        "error: cannot read entry 'second.txt' of 'lying.zip': File is larger than its declared uncompressed size\n"
+    );
+    assert!(
+        !destination.join("sub/deep.txt").exists(),
+        "the entry written before the failure survived"
+    );
+    assert!(
+        !destination.join("sub").exists(),
+        "the directory created before the failure survived"
+    );
+
+    let mut names: Vec<String> = fs::read_dir(&destination)
+        .expect("the destination reads")
+        .map(|entry| {
+            entry
+                .expect("the destination entry reads")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["keep.txt"],
+        "the rollback changed what the call found"
+    );
+    assert_eq!(
+        fs::read_to_string(destination.join("keep.txt")).expect("the existing file reads"),
+        "keep\n",
+        "the rollback rewrote a file the call did not create"
+    );
+}
+
+#[test]
+fn a_failure_mid_extraction_removes_the_destination_the_call_created() {
+    let (_directory, root) = rooted();
+    write_understating_archive(&root.join("lying.zip"));
+
+    let output = kennel(
+        Some(&root),
+        &[
+            "tool",
+            "run",
+            "unzip_file",
+            "--args",
+            r#"{"path":"lying.zip","dest":"out1"}"#,
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
+    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+    assert_eq!(
+        stderr(&output),
+        "error: cannot read entry 'second.txt' of 'lying.zip': File is larger than its declared uncompressed size\n"
+    );
+    assert!(
+        !root.join("out1").exists(),
+        "the rollback left the destination it created behind"
     );
 }
 
