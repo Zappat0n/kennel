@@ -9,9 +9,11 @@
 //!    drive-prefixed names are zip-slip and are refused with the name;
 //! 4. every entry's **declared** uncompressed size is at most
 //!    [`MAX_ENTRY_BYTES`] and their sum at most [`MAX_TOTAL_BYTES`];
-//! 5. every target resolves inside the root and none exists yet — the whole set
-//!    is checked before the first byte is written;
-//! 6. only then is the destination created and each entry extracted, with the
+//! 5. every target resolves inside the root through its deepest existing
+//!    ancestor and none exists yet — the whole set is checked before the first
+//!    byte is written;
+//! 6. only then is the destination created and each entry extracted, with each
+//!    entry's parent re-proved inside the root after it is created, the
 //!    per-entry read bounded to one byte past the cap and the actual bytes
 //!    counted against both caps, so a header that lies about its size cannot
 //!    bypass the declared check;
@@ -205,11 +207,10 @@ fn inspect(
 
         let target = destination.join(&relative);
 
-        // Lexical insurance: a validated relative entry under a destination
-        // that was proved inside the root cannot escape, and this says so.
-        if !target.starts_with(root) {
-            return Err(slip(&name));
-        }
+        // The name is valid, but the tree it lands in may not be: this proves
+        // the deepest existing ancestor of the target is inside the root, so a
+        // parent symlinked out of it is refused before anything is created.
+        files::ensure_inside(root, &target, &name)?;
 
         entries.push(Entry {
             index,
@@ -271,9 +272,10 @@ fn extract(
         if let Some(parent) = inspected.target.parent() {
             rollback.record_missing(parent);
 
-            fs::create_dir_all(parent).map_err(|error| ToolError::Evaluation {
-                message: format!("cannot create '{}': {error}", files::display(root, parent)),
-            })?;
+            // Pass one proved the tree as it was; this is the post-creation
+            // proof for this entry's parents, so a directory that became a
+            // symlink out of the root since then is caught before the write.
+            files::create_dir(root, parent)?;
         }
 
         // Recorded before the write: a write that fails half-way still leaves a
@@ -580,6 +582,84 @@ mod tests {
         assert_eq!(
             default_dest("tests/fixtures/workspace/archive.zip").expect("a nested zip name"),
             "archive"
+        );
+    }
+
+    /// Pass two is the half of the guard a hostile tree cannot reach through
+    /// `run`, because pass one refuses it first: it exists for the window
+    /// between the two passes. This drives `extract` with the tree as it is
+    /// after that window has opened, and checks that the refusal is rolled back
+    /// rather than left beside a half-extracted archive.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_refused_in_pass_two_rolls_back_the_entry_written_before_it() {
+        use std::io::Write;
+
+        let directory = tempfile::tempdir().expect("the test creates a temp directory");
+        let root = fs::canonicalize(directory.path()).expect("the temp directory resolves");
+        let outside = tempfile::tempdir().expect("the test creates a second temp directory");
+        let outside = fs::canonicalize(outside.path()).expect("the second temp directory resolves");
+
+        fs::create_dir(root.join("dest")).expect("the test creates the destination");
+        std::os::unix::fs::symlink(&outside, root.join("dest/out"))
+            .expect("the test creates a directory symlink");
+
+        let archive_path = root.join("race.zip");
+        let file = fs::File::create(&archive_path).expect("the test creates the archive");
+        let mut writer = zip::ZipWriter::new(file);
+
+        for (name, bytes) in [("ok.txt", &b"ok\n"[..]), ("out/new.txt", b"new\n")] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .expect("the test starts an entry");
+            writer.write_all(bytes).expect("the test writes an entry");
+        }
+
+        writer.finish().expect("the test finishes the archive");
+
+        let file = fs::File::open(&archive_path).expect("the test opens the archive");
+        let mut archive = ZipArchive::new(file).expect("the test reads the archive");
+        let destination = root.join("dest");
+        let entries = vec![
+            Entry {
+                index: 0,
+                name: "ok.txt".to_owned(),
+                target: destination.join("ok.txt"),
+            },
+            Entry {
+                index: 1,
+                name: "out/new.txt".to_owned(),
+                target: destination.join("out/new.txt"),
+            },
+        ];
+        let mut rollback = Rollback::default();
+        rollback.record_missing(&destination);
+
+        let extracted = extract(
+            &mut archive,
+            &root,
+            &destination,
+            &entries,
+            "race.zip",
+            &mut rollback,
+        )
+        .map_err(|error| rollback.undo(error, &root));
+
+        assert_eq!(
+            evaluation(extracted),
+            "path escapes the file root: 'dest/out'"
+        );
+        assert!(
+            !destination.join("ok.txt").exists(),
+            "the entry written before the refusal survived"
+        );
+        assert!(
+            !outside.join("new.txt").exists(),
+            "the refused entry was written outside the root"
+        );
+        assert!(
+            destination.is_dir(),
+            "the rollback removed a directory it found"
         );
     }
 }

@@ -7,10 +7,12 @@
 //! symlink cannot lift a read out of the tree. The variable is read here and
 //! nowhere else, and a tool never picks a root of its own.
 //!
-//! Nothing here writes: [`resolve_new`] only proves that the deepest ancestor
-//! that exists is inside the root, and [`create_dir`] is the caller's explicit
-//! request to create the directory it already resolved. That split is what lets
-//! `unzip_file` check every target before it writes the first one.
+//! Nothing here writes on its own: [`ensure_inside`] only proves that the
+//! deepest ancestor that exists is inside the root, [`resolve_new`] applies it
+//! to a path that does not have to exist yet, and [`create_dir`] is the
+//! caller's explicit request to create the directory it already resolved. That
+//! split is what lets `unzip_file` check every target before it writes the
+//! first one.
 
 use std::env;
 use std::fs;
@@ -65,39 +67,55 @@ pub fn resolve_existing(root: &Path, path: &str) -> Result<PathBuf, ToolError> {
     Ok(resolved)
 }
 
-/// Resolves a path that does not have to exist yet — `unzip_file`'s destination.
+/// Proves that `candidate` stays inside `root`, before anything is created or
+/// written, by canonicalizing the deepest ancestor that already exists.
 ///
-/// Confinement is checked against the deepest ancestor that does exist, before
-/// anything is created: a symlinked directory inside the root that points
-/// outside is refused here rather than followed by a later `create_dir_all`.
-pub fn resolve_new(root: &Path, path: &str) -> Result<PathBuf, ToolError> {
-    let candidate = root.join(relative(path)?);
-    let mut ancestor = candidate.as_path();
+/// A symlinked directory inside the root that points outside is refused here
+/// rather than followed by a later `create_dir_all` or write: the lexical
+/// rejection of `..` in [`relative`] cannot see a link, and the canonical proof
+/// of the deepest existing ancestor is what a link cannot pass. `requested` is
+/// the caller's own name for the path, so the error names what was asked for
+/// rather than a resolved absolute path.
+pub fn ensure_inside(root: &Path, candidate: &Path, requested: &str) -> Result<(), ToolError> {
+    let mut ancestor = candidate;
 
     while fs::symlink_metadata(ancestor).is_err() {
         ancestor = ancestor.parent().ok_or_else(|| ToolError::Evaluation {
-            message: format!("cannot resolve '{path}'"),
+            message: format!("cannot resolve '{requested}'"),
         })?;
     }
 
     // A validated relative path cannot climb, so this guard is lexical
     // insurance; the canonical check below is the one a symlink cannot pass.
     if !ancestor.starts_with(root) {
-        return Err(escapes(path));
+        return Err(escapes(requested));
     }
 
     let canonical = fs::canonicalize(ancestor).map_err(|error| ToolError::Evaluation {
-        message: format!("cannot resolve '{path}': {error}"),
+        message: format!("cannot resolve '{requested}': {error}"),
     })?;
 
-    contained(root, &canonical, path)?;
+    contained(root, &canonical, requested)
+}
+
+/// Resolves a path that does not have to exist yet — `unzip_file`'s destination.
+///
+/// Confinement is checked by [`ensure_inside`] against the deepest ancestor
+/// that does exist, before anything is created: a symlinked directory inside
+/// the root that points outside is refused here rather than followed by a later
+/// `create_dir_all`.
+pub fn resolve_new(root: &Path, path: &str) -> Result<PathBuf, ToolError> {
+    let candidate = root.join(relative(path)?);
+
+    ensure_inside(root, &candidate, path)?;
 
     Ok(candidate)
 }
 
-/// Creates a directory the caller already resolved with [`resolve_new`], then
-/// proves the created directory is still inside the root: a symlink can appear
-/// between the check and the write, and the proof is what survives that.
+/// Creates a directory the caller already resolved with [`resolve_new`] or
+/// [`ensure_inside`], then proves the created directory is still inside the
+/// root: a symlink can appear between the check and the write, and the proof is
+/// what survives that.
 pub fn create_dir(root: &Path, dir: &Path) -> Result<(), ToolError> {
     let label = display(root, dir);
 
@@ -290,6 +308,45 @@ mod tests {
 
         assert_eq!(resolved, root.join("archive/nested"));
         assert!(!resolved.exists(), "resolve_new wrote the destination");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_path_through_a_symlinked_ancestor_is_refused() {
+        let directory = tempfile::tempdir().expect("the test creates a temp directory");
+        let root = fs::canonicalize(directory.path()).expect("the temp directory resolves");
+        let outside = tempfile::tempdir().expect("the test creates a second temp directory");
+        let outside = fs::canonicalize(outside.path()).expect("the second temp directory resolves");
+        fs::create_dir(root.join("dest")).expect("the test creates a directory");
+        std::os::unix::fs::symlink(&outside, root.join("dest/out"))
+            .expect("the test creates a directory symlink");
+
+        assert_eq!(
+            evaluation(ensure_inside(
+                &root,
+                &root.join("dest/out/new.txt"),
+                "out/new.txt"
+            )),
+            "path escapes the file root: 'out/new.txt'"
+        );
+        assert!(
+            !outside.join("new.txt").exists(),
+            "ensure_inside created the file outside the root"
+        );
+    }
+
+    #[test]
+    fn a_wholly_new_path_under_the_root_is_inside() {
+        let directory = tempfile::tempdir().expect("the test creates a temp directory");
+        let root = fs::canonicalize(directory.path()).expect("the temp directory resolves");
+        let candidate = root.join("archive/nested/hello.txt");
+
+        ensure_inside(&root, &candidate, "archive/nested/hello.txt")
+            .expect("every ancestor that exists is inside the root");
+        assert!(
+            !root.join("archive").exists(),
+            "ensure_inside wrote a directory"
+        );
     }
 
     #[test]

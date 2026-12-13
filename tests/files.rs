@@ -692,6 +692,63 @@ fn an_absolute_entry_name_is_refused() {
     assert!(!root.join("sneaky").exists(), "the destination was created");
 }
 
+#[cfg(unix)]
+#[test]
+fn an_entry_through_a_symlinked_destination_directory_is_refused_and_nothing_is_written_outside() {
+    let (_directory, root) = rooted();
+    let outside = tempfile::tempdir().expect("the test creates a second temp directory");
+    let outside = fs::canonicalize(outside.path()).expect("the second temp directory resolves");
+
+    // The destination exists and one of its directories is a link out of the
+    // root: the entry name is valid and the target does not exist, so only the
+    // canonical proof of the deepest existing ancestor can refuse this.
+    fs::create_dir(root.join("dest")).expect("the test creates the destination");
+    std::os::unix::fs::symlink(&outside, root.join("dest/out"))
+        .expect("the test creates a directory symlink");
+
+    write_zip(&root.join("escape.zip"), &[("out/new.txt", b"escape\n")]);
+
+    let output = kennel(
+        Some(&root),
+        &[
+            "tool",
+            "run",
+            "unzip_file",
+            "--args",
+            r#"{"path":"escape.zip","dest":"dest"}"#,
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
+    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+    assert_eq!(
+        stderr(&output),
+        "error: path escapes the file root: 'out/new.txt'\n"
+    );
+    assert!(
+        !outside.join("new.txt").exists(),
+        "the entry was written outside the root: {}",
+        outside.join("new.txt").display()
+    );
+
+    let mut names: Vec<String> = fs::read_dir(root.join("dest"))
+        .expect("the destination reads")
+        .map(|entry| {
+            entry
+                .expect("the destination entry reads")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["out"],
+        "the refused extraction wrote under the root"
+    );
+}
+
 #[test]
 fn an_archive_over_the_entry_cap_is_refused_before_anything_is_written() {
     let (_directory, root) = rooted();
