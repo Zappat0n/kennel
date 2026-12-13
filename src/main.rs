@@ -999,10 +999,7 @@ fn search(query: &str, name: &str, k: usize, min_score: f32, mode: SearchMode) -
     };
 
     if mode == SearchMode::Keyword {
-        return match rag::keyword::search(&connection, name, query, k, min_score) {
-            Ok(hits) => emit_hits(&hits),
-            Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
-        };
+        return run_keyword(&connection, name, query, k, min_score);
     }
 
     match rag::search::readiness(&connection, name) {
@@ -1026,13 +1023,25 @@ fn search(query: &str, name: &str, k: usize, min_score: f32, mode: SearchMode) -
     // path asks the other question — does the chunk hold the caller's word — so it
     // runs only here, and only after the vector answer was empty.
     if vectors.is_empty() {
-        return match rag::keyword::search(&connection, name, query, k, min_score) {
-            Ok(hits) => emit_hits(&hits),
-            Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
-        };
+        return run_keyword(&connection, name, query, k, min_score);
     }
 
     emit_hits(&vectors)
+}
+
+/// The one keyword-run-and-render rule, shared by `--mode keyword` and the auto
+/// fallback, so both answer with the same hits and the same error exit.
+fn run_keyword(
+    connection: &Connection,
+    name: &str,
+    query: &str,
+    k: usize,
+    min_score: f32,
+) -> ExitCode {
+    match rag::keyword::search(connection, name, query, k, min_score) {
+        Ok(hits) => emit_hits(&hits),
+        Err(error) => emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1)),
+    }
 }
 
 /// The one rendering rule for both search modes: one line per hit, and nothing at

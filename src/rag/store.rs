@@ -303,7 +303,8 @@ pub fn each_chunk(
         "SELECT d.path, c.ordinal, c.text
            FROM chunks c
            JOIN documents d ON c.document_id = d.id
-          WHERE d.kb = ?1",
+          WHERE d.kb = ?1
+          ORDER BY d.path, c.ordinal",
     )?;
 
     let mut rows = statement.query(params![knowledge_base])?;
