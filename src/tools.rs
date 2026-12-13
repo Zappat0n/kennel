@@ -4,11 +4,16 @@
 //! agent loop resolve every name through [`ToolRegistry::get`]. Three built-in
 //! tools — the calculator, `http_fetch` and `current_time` — plus the dynamic
 //! `final_answer` tool a `--output` run adds for its schema.
+//!
+//! [`search_knowledge`] is deliberately not in [`registry`]: it holds a corpus's
+//! state connection and embedder, so only `kennel ask --corpus <name>` can build
+//! it, and `kennel tools list` never shows a tool the run was not given.
 
 pub mod calculator;
 pub mod current_time;
 pub mod final_answer;
 pub mod http_fetch;
+pub mod search_knowledge;
 
 use crate::registry::ToolRegistry;
 use crate::tools::calculator::Calculator;

@@ -235,6 +235,30 @@ pub fn insert_chunk(
     Ok(())
 }
 
+/// The full stored text of one chunk, or `None` when the corpus holds no such row.
+///
+/// The search paths answer with a snippet, which is all one terminal line wants; a
+/// tool that hands the model evidence needs the whole chunk so it can centre its
+/// own snippet on the term the query matched. This is that read — one indexed row,
+/// no schema change.
+pub fn chunk_text(
+    connection: &Connection,
+    knowledge_base: &str,
+    document: &str,
+    ordinal: i64,
+) -> rusqlite::Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT c.text
+               FROM chunks c
+               JOIN documents d ON c.document_id = d.id
+              WHERE d.kb = ?1 AND d.path = ?2 AND c.ordinal = ?3",
+            params![knowledge_base, document, ordinal],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
 /// Whether the knowledge base holds at least one chunk with a vector.
 ///
 /// `search` asks this before it embeds the query: a corpus that was never

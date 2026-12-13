@@ -16,10 +16,10 @@ One binary crate. Modules appear as the versions need them; nothing is created b
 |---|---|---|
 | `config` | v0.1 | environment, key, base URL, model; redaction |
 | `provider` | v0.1 → v0.3 | HTTP chat call; later `LlmRequest`/`LlmResponse` and message assembly |
-| `tools` | v0.2 → v0.3 | definitions, schema generation, registry, built-ins, MCP adapter |
+| `tools` | v0.2 → v0.4 | definitions, schema generation, registry, built-ins, the run-scoped `search_knowledge`, MCP adapter |
 | `context` | v0.3 | content items, events, `ExecutionContext`, fold |
 | `agent` | v0.3 | `run`/`step`/`think`/`act`, structured output |
-| `rag` | v0.4 | ingest, chunk, embed through `/embeddings`, cosine search (`kennel search`), keyword fallback, citations |
+| `rag` | v0.4 | ingest, chunk, embed through `/embeddings`, cosine search (`kennel search` and the `search_knowledge` tool's default path), keyword fallback, citations |
 | `state` | v0.4 | the CLI state file: directory resolution, pragmas, corpus schema and its in-place migration |
 | `memory` | v0.5 | context strategies, sessions, long-term memory |
 | `planning` | v0.6 | plan and reflect tools |

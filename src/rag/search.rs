@@ -158,6 +158,45 @@ pub fn search(
     Ok(top.into_sorted())
 }
 
+/// The default retrieval path: one query, cosine first, keywords as the fallback.
+///
+/// This is `kennel search`'s `--mode auto` policy in one place, so the
+/// `search_knowledge` tool answers with the same hits the CLI prints instead of
+/// re-deriving the three-way [`Readiness`] decision:
+///
+/// - [`Readiness::Missing`] is [`RagError::MissingKnowledgeBase`], the answer
+///   `corpus remove` and [`search`] give;
+/// - [`Readiness::Idle`] is no hits and no request. The fallback exists for a near
+///   miss on a vector-ready corpus, so an unembedded or legacy corpus keeps
+///   meaning "nothing to rank" rather than becoming a keyword answer;
+/// - [`Readiness::Ready`] runs [`search`] and, only when that produced nothing at
+///   or above `min_score`, asks the other question with
+///   [`super::keyword::search`] — does the chunk hold the caller's word.
+pub fn search_auto(
+    connection: &Connection,
+    embedder: &Embedder,
+    knowledge_base: &str,
+    query: &str,
+    k: usize,
+    min_score: f32,
+) -> Result<Vec<Hit>, RagError> {
+    match readiness(connection, knowledge_base)? {
+        Readiness::Missing => Err(RagError::MissingKnowledgeBase {
+            name: knowledge_base.to_owned(),
+        }),
+        Readiness::Idle => Ok(Vec::new()),
+        Readiness::Ready(_) => {
+            let hits = search(connection, embedder, knowledge_base, query, k, min_score)?;
+
+            if hits.is_empty() {
+                return super::keyword::search(connection, knowledge_base, query, k, min_score);
+            }
+
+            Ok(hits)
+        }
+    }
+}
+
 /// At most `k` hits, kept while the corpus streams past.
 ///
 /// A `BinaryHeap` is a max-heap whose `Ord` is [`order`], so its top is the *worst*

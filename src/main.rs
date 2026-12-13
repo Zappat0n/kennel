@@ -16,6 +16,7 @@ use kennel::request::LlmRequest;
 use kennel::state;
 use kennel::tools;
 use kennel::tools::final_answer::{FinalAnswer, NAME as FINAL_ANSWER};
+use kennel::tools::search_knowledge::SearchKnowledge;
 use kennel::trace::Trace;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -27,6 +28,17 @@ const CHECK_PROMPT: &str = "Reply with the single word: ok";
 /// calling tools without answering is stopped here rather than looping forever;
 /// `--max-steps` overrides it for one run.
 const MAX_STEPS: u32 = 8;
+
+/// What the agent is told when `--corpus` attaches a knowledge base.
+///
+/// Citation enforcement is this instruction and the mocks in
+/// `tests/search_knowledge.rs`, nothing more: an uncited answer is a run that
+/// succeeded without a source, and a post-run check that failed it would be a
+/// second contract the tool result already makes possible to satisfy — every
+/// citation the model can copy is one the tool returned.
+const KNOWLEDGE_INSTRUCTION: &str = "You have a knowledge base through the search_knowledge tool. \
+Use it for questions it may answer. Cite the exact citations it returns in square brackets, for \
+example [document#2]. Never cite a source the tool did not return.";
 
 enum Command {
     Version,
@@ -46,6 +58,8 @@ enum Command {
         output: Option<String>,
         /// The recorded provider responses to replay instead of calling one.
         replay: Option<String>,
+        /// The knowledge base this run may search through `search_knowledge`.
+        corpus: Option<String>,
     },
     ToolSchema(String),
     ToolRun {
@@ -97,6 +111,20 @@ enum SearchMode {
 struct McpSpec {
     command: String,
     name: Option<String>,
+}
+
+/// The optional wiring a run may be given beyond its prompt and provider.
+///
+/// The three travel together because they are one decision — what this run is
+/// attached to — and one value keeps [`ask`]'s signature readable rather than
+/// four more positional parameters.
+struct RunAttachments<'a> {
+    /// The JSON Schema file that makes the answer structured.
+    output: Option<&'a str>,
+    /// The recorded provider responses to replay instead of calling one.
+    replay: Option<&'a str>,
+    /// The knowledge base `search_knowledge` reads.
+    corpus: Option<&'a str>,
 }
 
 /// The provider one run talks to, live or recorded.
@@ -175,14 +203,18 @@ fn main() -> ExitCode {
             mcp,
             output,
             replay,
+            corpus,
         } => ask(
             &prompt,
             overrides,
             trace,
             max_steps,
             mcp,
-            output.as_deref(),
-            replay.as_deref(),
+            RunAttachments {
+                output: output.as_deref(),
+                replay: replay.as_deref(),
+                corpus: corpus.as_deref(),
+            },
         ),
         Command::ToolSchema(name) => tool_schema(&name),
         Command::ToolRun { name, args, mcp } => tool_run(&name, &args, mcp),
@@ -278,6 +310,11 @@ fn parse_provider(args: &[String]) -> Command {
 /// provider-response fixture. It replaces the live provider for the run, so
 /// `--model` and `--base-url` are accepted but ignored, and no config or key is
 /// needed.
+///
+/// `--corpus <name>` attaches a knowledge base for the run: the `search_knowledge`
+/// tool is registered and the agent is instructed to cite its results. Its value is
+/// required and non-blank, and it is refused together with `--replay`, which by
+/// contract resolves no config and reaches no network.
 fn parse_ask(args: &[String]) -> Command {
     let mut overrides = Overrides::default();
     let mut words: Vec<&str> = Vec::new();
@@ -287,6 +324,7 @@ fn parse_ask(args: &[String]) -> Command {
     let mut mcp_name: Option<String> = None;
     let mut output: Option<String> = None;
     let mut replay: Option<String> = None;
+    let mut corpus: Option<String> = None;
     let mut rest = args.iter();
 
     while let Some(arg) = rest.next() {
@@ -326,6 +364,13 @@ fn parse_ask(args: &[String]) -> Command {
                 }
                 continue;
             }
+            "--corpus" => {
+                match rest.next().filter(|value| !value.trim().is_empty()) {
+                    Some(value) => corpus = Some(value.clone()),
+                    None => return Command::Usage,
+                }
+                continue;
+            }
             "--name" => {
                 match rest.next() {
                     Some(value) => mcp_name = Some(value.clone()),
@@ -352,6 +397,13 @@ fn parse_ask(args: &[String]) -> Command {
         return Command::Usage;
     }
 
+    // Replay is no-config, no-key and no-network by contract; attaching a corpus
+    // would need a key to embed the query, so the pair is refused rather than
+    // half-honoured.
+    if replay.is_some() && corpus.is_some() {
+        return Command::Usage;
+    }
+
     let mcp = match (mcp_command, mcp_name) {
         (Some(command), name) => Some(McpSpec { command, name }),
         (None, None) => None,
@@ -366,6 +418,7 @@ fn parse_ask(args: &[String]) -> Command {
         mcp,
         output,
         replay,
+        corpus,
     }
 }
 
@@ -1229,15 +1282,33 @@ fn build_registry(server: Option<McpSpec>) -> Result<ToolRegistry, String> {
 /// fixture is read and validated first, then the same loop runs the same tools
 /// with no config, key or network. A bad fixture is one `error:` line and exit
 /// 2, before any tool is built (T-v03-07).
+///
+/// `--corpus <name>` attaches a knowledge base: `search_knowledge` is registered
+/// for this run and the agent is told to cite what it returns (T-v04-04). A name
+/// the state file does not hold is [`missing_knowledge_base`]'s one line and exit
+/// 1, raised before the first chat request; an idle corpus registers the tool,
+/// which then answers `no hits` without a request. The corpus is attached with
+/// the run's `--base-url`, so the flag reaches both the chat and the embedding
+/// endpoint.
 fn ask(
     prompt: &str,
     overrides: Overrides,
     traced: bool,
     max_steps: u32,
     mcp: Option<McpSpec>,
-    output: Option<&str>,
-    replay: Option<&str>,
+    attachments: RunAttachments<'_>,
 ) -> ExitCode {
+    let RunAttachments {
+        output,
+        replay,
+        corpus,
+    } = attachments;
+
+    // The embedding client reads the same base URL the chat client does, and
+    // `RunProvider::build` consumes the overrides; the clone is what lets a
+    // `--base-url` flag reach `/embeddings` as well.
+    let embedding_base_url = overrides.base_url.clone();
+
     let provider = match RunProvider::build(replay, overrides) {
         Ok(provider) => provider,
         Err((code, error)) => return emit(io::stderr(), &format!("error: {error}"), code),
@@ -1268,7 +1339,44 @@ fn ask(
         return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
     }
 
-    let mut agent = Agent::new("agent", Vec::new(), provider.model(), registry, max_steps);
+    let mut instructions = Vec::new();
+
+    if let Some(name) = corpus {
+        let connection = match open_state_if_present() {
+            Ok(Some(connection)) => connection,
+            Ok(None) => return missing_knowledge_base(name),
+            Err(code) => return code,
+        };
+
+        // The name is checked before the embedder is built, so a corpus that is
+        // not there is named without a config question first. An idle corpus is
+        // not an error: the tool answers `no hits` when it is called.
+        match rag::search::readiness(&connection, name) {
+            Ok(rag::search::Readiness::Missing) => return missing_knowledge_base(name),
+            Ok(rag::search::Readiness::Idle | rag::search::Readiness::Ready(_)) => {}
+            Err(error) => {
+                return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
+            }
+        }
+
+        let embedder = match embedder_for(Overrides {
+            base_url: embedding_base_url,
+            ..Overrides::default()
+        }) {
+            Ok(embedder) => embedder,
+            Err(code) => return code,
+        };
+
+        if let Err(error) =
+            registry.register(Box::new(SearchKnowledge::new(connection, embedder, name)))
+        {
+            return emit(io::stderr(), &format!("error: {error}"), ExitCode::from(1));
+        }
+
+        instructions.push(KNOWLEDGE_INSTRUCTION.to_owned());
+    }
+
+    let mut agent = Agent::new("agent", instructions, provider.model(), registry, max_steps);
 
     if structured {
         agent = agent.with_output_tool(FINAL_ANSWER);
