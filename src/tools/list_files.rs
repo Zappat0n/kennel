@@ -75,7 +75,12 @@ fn read_entries(directory: &std::path::Path, path: &str) -> Result<Vec<(String, 
 
         // `file_type` is the entry's own type, so a symlink to a directory is
         // not a directory here: it is listed and never walked.
-        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        let is_dir = entry
+            .file_type()
+            .map_err(|error| ToolError::Evaluation {
+                message: format!("cannot read '{path}': {error}"),
+            })?
+            .is_dir();
 
         entries.push((entry.file_name().to_string_lossy().into_owned(), is_dir));
     }
