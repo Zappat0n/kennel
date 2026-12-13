@@ -627,6 +627,37 @@ fn a_second_extraction_refuses_to_overwrite_and_changes_nothing() {
 }
 
 #[test]
+fn a_duplicate_entry_target_is_refused_before_anything_is_written() {
+    let (_directory, root) = rooted();
+    write_zip(
+        &root.join("duplicate.zip"),
+        &[("hello.txt", b"hello\n"), ("./hello.txt", b"hello\n")],
+    );
+
+    let output = kennel(
+        Some(&root),
+        &[
+            "tool",
+            "run",
+            "unzip_file",
+            "--args",
+            r#"{"path":"duplicate.zip","dest":"out"}"#,
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
+    assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
+    assert_eq!(
+        stderr(&output),
+        "error: duplicate entry target 'out/hello.txt': 'hello.txt' and './hello.txt'\n"
+    );
+    assert!(
+        !root.join("out").exists(),
+        "the refused extraction created the destination"
+    );
+}
+
+#[test]
 fn a_zip_slip_entry_is_refused_and_nothing_is_written_outside() {
     let (_directory, root) = rooted();
     let outside = root

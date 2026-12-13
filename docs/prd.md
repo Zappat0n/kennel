@@ -152,7 +152,7 @@ Requirement IDs are stable; tasks reference them. An FR describes a capability, 
 ### 5.4 Tools — FR-400
 
 - **FR-401** Unified `Tool` contract: name, description, JSON schema, async execute with context access.
-- **FR-402** Built-ins: calculator, HTTP fetch (SSRF-safe), file read/list within an allowed root, current time.
+- **FR-402** Built-ins: calculator, HTTP fetch (SSRF-safe), file read/list and zip archive extraction within an allowed root, current time.
 - **FR-403** MCP client: connect to stdio and HTTP MCP servers, list tools, expose them to an agent under a namespaced name, call them with timeout.
 - **FR-404** Per-agent tool allowlist; a tool not on the list cannot be called even if the model emits its name.
 - **FR-405** Tool schema sent to the model is generated from the Rust definition, not hand-written JSON.

@@ -10,8 +10,8 @@
 //! 4. every entry's **declared** uncompressed size is at most
 //!    [`MAX_ENTRY_BYTES`] and their sum at most [`MAX_TOTAL_BYTES`];
 //! 5. every target resolves inside the root through its deepest existing
-//!    ancestor and none exists yet — the whole set is checked before the first
-//!    byte is written;
+//!    ancestor, no two entries share a target, and none exists yet — the whole
+//!    set is checked before the first byte is written;
 //! 6. only then is the destination created and each entry extracted, with each
 //!    entry's parent re-proved inside the root after it is created, the
 //!    per-entry read bounded to one byte past the cap and the actual bytes
@@ -25,8 +25,9 @@
 //! line; a file's parents are created as needed. The output is one relative path
 //! per extracted file, in archive order.
 
+use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use schemars::JsonSchema;
@@ -173,6 +174,7 @@ fn inspect(
     path: &str,
 ) -> Result<Vec<Entry>, ToolError> {
     let mut entries = Vec::new();
+    let mut seen = HashMap::new();
     let mut declared_total = 0;
 
     for index in 0..archive.len() {
@@ -211,6 +213,19 @@ fn inspect(
         // the deepest existing ancestor of the target is inside the root, so a
         // parent symlinked out of it is refused before anything is created.
         files::ensure_inside(root, &target, &name)?;
+
+        // Two names that differ only by a `.` component resolve to one path, so
+        // the overwrite refusal below — which asks the filesystem what exists —
+        // cannot see the second: both targets are absent when it runs, and the
+        // second write would replace the first with the call still succeeding.
+        if let Some(first) = seen.insert(target.clone(), name.clone()) {
+            return Err(ToolError::Evaluation {
+                message: format!(
+                    "duplicate entry target '{}': '{first}' and '{name}'",
+                    files::display(root, &target)
+                ),
+            });
+        }
 
         entries.push(Entry {
             index,
@@ -282,12 +297,20 @@ fn extract(
         // file behind, and it is this call's to remove.
         rollback.record_file(&inspected.target);
 
-        fs::write(&inspected.target, &bytes).map_err(|error| ToolError::Evaluation {
-            message: format!(
-                "cannot write '{}': {error}",
-                files::display(root, &inspected.target)
-            ),
-        })?;
+        // `create_new` instead of `fs::write`: the target was proved absent in
+        // pass one, so a path that exists now appeared in the window between the
+        // passes, and one of those is a symlink to somewhere else. Following it
+        // would write outside the root, which is the hole pass one's
+        // `symlink_metadata` check cannot close for the write that follows it.
+        let mut handle = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&inspected.target)
+            .map_err(|error| cannot_write(root, &inspected.target, error))?;
+
+        handle
+            .write_all(&bytes)
+            .map_err(|error| cannot_write(root, &inspected.target, error))?;
 
         written.push(files::display(root, &inspected.target));
     }
@@ -464,6 +487,15 @@ fn slip(name: &str) -> ToolError {
     }
 }
 
+/// A target the call could not write, named the way it was requested. The open
+/// and the write are one failure to the caller: either way the file is this
+/// call's to remove.
+fn cannot_write(root: &Path, target: &Path, error: io::Error) -> ToolError {
+    ToolError::Evaluation {
+        message: format!("cannot write '{}': {error}", files::display(root, target)),
+    }
+}
+
 fn total_after(total: u64, bytes: u64, path: &str) -> Result<u64, ToolError> {
     let sum = total
         .checked_add(bytes)
@@ -593,8 +625,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_parent_refused_in_pass_two_rolls_back_the_entry_written_before_it() {
-        use std::io::Write;
-
         let directory = tempfile::tempdir().expect("the test creates a temp directory");
         let root = fs::canonicalize(directory.path()).expect("the temp directory resolves");
         let outside = tempfile::tempdir().expect("the test creates a second temp directory");
