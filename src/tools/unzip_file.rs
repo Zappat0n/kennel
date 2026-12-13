@@ -22,13 +22,15 @@
 //!    root is left as it was found.
 //!
 //! Directory entries are validated like any other name and produce no output
-//! line; a file's parents are created as needed. The output is one relative path
+//! line; a file's parents are created as needed. An archive with no file
+//! entries writes nothing, not even the destination directory: the call reports
+//! success and leaves the root as it found it. The output is one relative path
 //! per extracted file, in archive order.
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -249,6 +251,13 @@ fn extract(
     path: &str,
     rollback: &mut Rollback,
 ) -> Result<String, ToolError> {
+    // An archive with no file entries has nothing to write, and a destination
+    // directory created for nothing is a side effect the caller would have to
+    // undo by hand: the call reports success and leaves the root as it found it.
+    if entries.is_empty() {
+        return Ok(String::new());
+    }
+
     files::create_dir(root, destination)?;
 
     let mut written = Vec::new();
@@ -447,29 +456,24 @@ fn entry_name(
 /// absolute, it climbs with `..`, it uses a backslash separator, or it opens
 /// with a drive letter. `zip`'s `enclosed_name` would strip the parent
 /// components instead of reporting them, which hides the attempt.
+///
+/// The component walk is [`files::validate_relative`], shared with the file
+/// tools' `path` argument, so the accept/refuse rule lives in one place; only
+/// the wording is this module's, because an entry that slips is named as an
+/// archive entry. A blank name needs no check of its own here — the walk
+/// refuses it and the refusal is what names it.
 fn slipped_or_relative(name: &str) -> Result<PathBuf, ToolError> {
-    if name.trim().is_empty() {
-        return Err(ToolError::Evaluation {
-            message: "the archive holds an entry with an empty name".to_owned(),
-        });
-    }
-
     if name.contains('\\') || has_drive_prefix(name) {
         return Err(slip(name));
     }
 
-    let relative = Path::new(name);
-
-    for component in relative.components() {
-        match component {
-            Component::Normal(_) | Component::CurDir => {}
-            Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
-                return Err(slip(name));
-            }
-        }
+    match files::validate_relative(name) {
+        Ok(relative) => Ok(relative.to_path_buf()),
+        Err(files::Refusal::Empty) => Err(ToolError::Evaluation {
+            message: "the archive holds an entry with an empty name".to_owned(),
+        }),
+        Err(files::Refusal::Parent | files::Refusal::Absolute) => Err(slip(name)),
     }
-
-    Ok(relative.to_path_buf())
 }
 
 fn has_drive_prefix(name: &str) -> bool {

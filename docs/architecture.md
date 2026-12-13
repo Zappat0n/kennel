@@ -52,6 +52,10 @@ main ──▶ platform serve | CLI subcommands
 
 **The split happens at v0.8, not before** (ADR 0002): the modules that have become the framework move to crates by capability, and `platform` stays an application. Until then there is one `Cargo.toml` and one `src/`.
 
+### File-tool root
+
+`tools::files` is the single place the file tools' root is resolved: one root per call, canonicalized per call, and no CLI flag anywhere in the binary. What follows from resolving it from the process rather than from an operator argument is the blast radius, and the decision is to keep it: with no override set, the root is whatever the process can already reach, so a run started inside a directory reads that directory — a `.env`, a state file placed in the tree, the project's source — through `read_file`, and `unzip_file` writes there, because the write tool is offered to the agent loop in every run, ungated. Confining a run today is the operator's `KENNEL_FILE_ROOT`, and that is the whole of the control. The opt-in approval prompt (T-v04-06) is the first point at which a run can be made to ask before `unzip_file` writes — `--approve` names the tool it should stop on — but it gates nothing by default, so a run that names no tools still writes, and the exposure is the operator's to narrow rather than the tool's to refuse.
+
 ## 2. Planned, by version
 
 Rows for v0.1–v0.4 describe what is on disk; later rows are planned.

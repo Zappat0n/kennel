@@ -599,6 +599,41 @@ fn an_archive_with_a_directory_entry_extracts_the_nested_file_and_prints_its_pat
     );
 }
 
+/// The destination is only created when something will be written into it, so
+/// an archive that yields no file must leave the root exactly as it found it.
+/// Both shapes count: a valid archive with zero entries, and one whose only
+/// entry is a directory.
+#[test]
+fn an_archive_with_no_file_entries_creates_nothing() {
+    let (_directory, root) = rooted();
+
+    write_zip(&root.join("empty.zip"), &[]);
+    write_zip(&root.join("only-a-directory.zip"), &[("sub/", &b""[..])]);
+
+    for (name, destination) in [
+        ("empty.zip", "empty"),
+        ("only-a-directory.zip", "only-a-directory"),
+    ] {
+        let args = format!(r#"{{"path":"{name}"}}"#);
+        let output = kennel(Some(&root), &["tool", "run", "unzip_file", "--args", &args]);
+
+        assert!(
+            output.status.success(),
+            "archive {name}: exit: {}",
+            output.status
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "archive {name}: stdout: {:?}",
+            stdout(&output)
+        );
+        assert!(
+            !root.join(destination).exists(),
+            "archive {name}: the call created a destination for an archive it extracted nothing from"
+        );
+    }
+}
+
 #[test]
 fn a_second_extraction_refuses_to_overwrite_and_changes_nothing() {
     let (_directory, root) = rooted();
@@ -906,9 +941,14 @@ fn a_failure_after_the_first_entry_was_written_rolls_the_call_back() {
 
     assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
     assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
-    assert_eq!(
-        stderr(&output),
-        "error: cannot read entry 'second.txt' of 'lying.zip': File is larger than its declared uncompressed size\n"
+
+    // Only the prefix is asserted: the rest of the line is the `zip` crate's
+    // wording for a bounded read that hit its declared size, and pinning it
+    // would couple this suite to a third-party crate's message.
+    assert!(
+        stderr(&output).starts_with("error: cannot read entry 'second.txt' of 'lying.zip'"),
+        "stderr: {:?}",
+        stderr(&output)
     );
     assert!(
         !destination.join("sub/deep.txt").exists(),
@@ -960,9 +1000,13 @@ fn a_failure_mid_extraction_removes_the_destination_the_call_created() {
 
     assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
     assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
-    assert_eq!(
-        stderr(&output),
-        "error: cannot read entry 'second.txt' of 'lying.zip': File is larger than its declared uncompressed size\n"
+
+    // As in the case above, the crate's own wording after the prefix is not
+    // kennel's to pin: only the part this tool composes is asserted.
+    assert!(
+        stderr(&output).starts_with("error: cannot read entry 'second.txt' of 'lying.zip'"),
+        "stderr: {:?}",
+        stderr(&output)
     );
     assert!(
         !root.join("out1").exists(),

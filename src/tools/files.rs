@@ -24,7 +24,7 @@ use crate::tool::ToolError;
 /// The environment variable that moves the file tools' root. Unset or empty
 /// means "the current directory"; there is no CLI flag, so a run's root is the
 /// same one its tools see.
-pub const ROOT_ENV: &str = "KENNEL_FILE_ROOT";
+const ROOT_ENV: &str = "KENNEL_FILE_ROOT";
 
 /// The canonical root for this call.
 ///
@@ -85,11 +85,13 @@ pub fn ensure_inside(root: &Path, candidate: &Path, requested: &str) -> Result<(
         })?;
     }
 
-    // A validated relative path cannot climb, so this guard is lexical
-    // insurance; the canonical check below is the one a symlink cannot pass.
-    if !ancestor.starts_with(root) {
-        return Err(escapes(requested));
-    }
+    // A validated relative path cannot climb, so this is a debug assertion
+    // rather than a runtime check: the canonical proof below is the one a
+    // symlink cannot pass.
+    debug_assert!(
+        ancestor.starts_with(root),
+        "a validated relative path stays under the root"
+    );
 
     let canonical = fs::canonicalize(ancestor).map_err(|error| ToolError::Evaluation {
         message: format!("cannot resolve '{requested}': {error}"),
@@ -146,13 +148,26 @@ pub fn display(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
+/// Why a path cannot be used as a path relative to the root.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// The path is blank, or blank after trimming.
+    Empty,
+    /// The path holds a `..` component.
+    Parent,
+    /// The path is absolute or carries a Windows prefix.
+    Absolute,
+}
+
 /// Rejects blank, absolute, prefixed and climbing paths; accepts everything
-/// else as a relative path this module may join onto the root.
-fn relative(path: &str) -> Result<&Path, ToolError> {
+/// else as a relative path a caller may join onto the root.
+///
+/// The refusal is a value rather than an error so each caller keeps its own
+/// wording: the file tools name the path they were handed, and an archive entry
+/// names itself as zip-slip.
+pub(super) fn validate_relative(path: &str) -> Result<&Path, Refusal> {
     if path.trim().is_empty() {
-        return Err(ToolError::InvalidArguments {
-            message: "path cannot be empty".to_owned(),
-        });
+        return Err(Refusal::Empty);
     }
 
     let candidate = Path::new(path);
@@ -160,20 +175,28 @@ fn relative(path: &str) -> Result<&Path, ToolError> {
     for component in candidate.components() {
         match component {
             Component::Normal(_) | Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(ToolError::Evaluation {
-                    message: format!("path must not contain '..': '{path}'"),
-                });
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(ToolError::Evaluation {
-                    message: format!("path must be relative to the file root: '{path}'"),
-                });
-            }
+            Component::ParentDir => return Err(Refusal::Parent),
+            Component::RootDir | Component::Prefix(_) => return Err(Refusal::Absolute),
         }
     }
 
     Ok(candidate)
+}
+
+/// Rejects blank, absolute, prefixed and climbing paths; accepts everything
+/// else as a relative path this module may join onto the root.
+fn relative(path: &str) -> Result<&Path, ToolError> {
+    validate_relative(path).map_err(|refusal| match refusal {
+        Refusal::Empty => ToolError::InvalidArguments {
+            message: "path cannot be empty".to_owned(),
+        },
+        Refusal::Parent => ToolError::Evaluation {
+            message: format!("path must not contain '..': '{path}'"),
+        },
+        Refusal::Absolute => ToolError::Evaluation {
+            message: format!("path must be relative to the file root: '{path}'"),
+        },
+    })
 }
 
 fn contained(root: &Path, resolved: &Path, requested: &str) -> Result<(), ToolError> {
