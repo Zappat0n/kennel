@@ -158,6 +158,77 @@ pub fn search(
     Ok(top.into_sorted())
 }
 
+/// The auto rule for a caller that already holds a [`Readiness`] answer: cosine
+/// first, keywords only when a vector-ready corpus produced nothing.
+///
+/// This is `kennel search`'s `--mode auto` policy and the `search_knowledge`
+/// tool's, in one place, so the two cannot drift apart:
+///
+/// - [`Readiness::Missing`] is [`RagError::MissingKnowledgeBase`], the answer
+///   `corpus remove` and [`search`] give;
+/// - [`Readiness::Idle`] is no hits and no request. The fallback exists for a near
+///   miss on a vector-ready corpus, so an unembedded or legacy corpus keeps
+///   meaning "nothing to rank" rather than becoming a keyword answer;
+/// - [`Readiness::Ready`] runs [`search`] and, only when that produced nothing at
+///   or above `min_score`, asks the other question with
+///   [`super::keyword::search`] — does the chunk hold the caller's word.
+///
+/// The decision is a parameter rather than a second [`readiness`] read here
+/// because `kennel search` must make it *before* it resolves config and builds the
+/// embedder: it asks once and passes the answer, instead of re-deriving the rule.
+pub fn search_ready(
+    connection: &Connection,
+    embedder: &Embedder,
+    knowledge_base: &str,
+    readiness: &Readiness,
+    query: &str,
+    k: usize,
+    min_score: f32,
+) -> Result<Vec<Hit>, RagError> {
+    match readiness {
+        Readiness::Missing => Err(RagError::MissingKnowledgeBase {
+            name: knowledge_base.to_owned(),
+        }),
+        Readiness::Idle => Ok(Vec::new()),
+        Readiness::Ready(_) => {
+            let hits = search(connection, embedder, knowledge_base, query, k, min_score)?;
+
+            if hits.is_empty() {
+                return super::keyword::search(connection, knowledge_base, query, k, min_score);
+            }
+
+            Ok(hits)
+        }
+    }
+}
+
+/// [`search_ready`] with the readiness question still to be asked: one query,
+/// cosine first, keywords as the fallback.
+///
+/// It asks [`readiness`] and hands the answer over, so a caller holding a
+/// connection and an embedder — the `search_knowledge` tool — answers with the
+/// same hits the CLI prints without re-deriving the three-way decision.
+pub fn search_auto(
+    connection: &Connection,
+    embedder: &Embedder,
+    knowledge_base: &str,
+    query: &str,
+    k: usize,
+    min_score: f32,
+) -> Result<Vec<Hit>, RagError> {
+    let readiness = readiness(connection, knowledge_base)?;
+
+    search_ready(
+        connection,
+        embedder,
+        knowledge_base,
+        &readiness,
+        query,
+        k,
+        min_score,
+    )
+}
+
 /// At most `k` hits, kept while the corpus streams past.
 ///
 /// A `BinaryHeap` is a max-heap whose `Ord` is [`order`], so its top is the *worst*
