@@ -37,7 +37,9 @@ fn kennel(dir: &TempDir) -> Command {
         .current_dir(dir.path())
         .env_remove("KENNEL_API_KEY")
         .env_remove("KENNEL_BASE_URL")
-        .env_remove("KENNEL_MODEL");
+        .env_remove("KENNEL_MODEL")
+        .env_remove("KENNEL_CONTEXT_MODEL")
+        .env_remove("KENNEL_CONTEXT_THRESHOLD");
     command
 }
 
@@ -418,17 +420,32 @@ fn a_provider_error_under_trace_reports_failed_without_the_key() {
 
     mock.assert();
     assert_eq!(output.status.code(), Some(1), "exit: {}", output.status);
-    // The run failed before any response, so there is no event to trace; the
+    // The run failed before any response, so there is no response to trace; the
     // terminal status carries the outcome.
     assert_eq!(stdout(&output), "status=failed steps=0\n");
 
     let stderr = stderr(&output);
-    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr:?}");
     assert!(
-        stderr.starts_with("error: authentication failed"),
+        stderr.starts_with(
+            "context: strategy=off applied=false kept=1 dropped=0 tokens_est=409 threshold=50000\n"
+        ),
         "stderr: {stderr:?}"
     );
-    assert!(!stderr.contains("[trace]"), "stderr: {stderr:?}");
+    assert!(
+        stderr.contains("[trace] step=1 event=provider.request messages=1"),
+        "stderr: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("event=provider.response"),
+        "a failed call traced a response: {stderr:?}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .last()
+            .is_some_and(|line| line.starts_with("error: authentication failed")),
+        "stderr: {stderr:?}"
+    );
     assert!(!stderr.contains(SECRET), "key leaked to stderr");
 }
 
@@ -540,8 +557,12 @@ fn a_failing_tool_is_an_observation_the_model_receives() {
     assert_eq!(
         stderr(&output),
         concat!(
+            "context: strategy=off applied=false kept=1 dropped=0 tokens_est=409 threshold=50000\n",
+            "[trace] step=1 event=provider.request messages=1\n",
             "[trace] step=1 event=tool.call tool=calculator args={\"expression\":\"1/0\"}\n",
             "[trace] step=1 event=tool.result ok=false error=\"division by zero\"\n",
+            "context: strategy=off applied=false kept=3 dropped=0 tokens_est=424 threshold=50000\n",
+            "[trace] step=2 event=provider.request messages=3\n",
             "[trace] step=2 event=provider.response final=true\n",
         )
     );
@@ -708,6 +729,8 @@ fn max_steps_one_stops_after_one_step_and_prints_max_steps() {
     assert_eq!(
         stderr(&output),
         concat!(
+            "context: strategy=off applied=false kept=1 dropped=0 tokens_est=409 threshold=50000\n",
+            "[trace] step=1 event=provider.request messages=1\n",
             "[trace] step=1 event=tool.call tool=calculator args={\"expression\":\"1234*5678\"}\n",
             "[trace] step=1 event=tool.result ok=true output=\"7006652\"\n",
         )
@@ -956,5 +979,306 @@ fn replay_with_a_missing_fixture_exits_2_and_makes_no_request() {
             .map(|line| line.starts_with("error: cannot read")),
         Some(true),
         "stderr: {stderr:?}"
+    );
+}
+
+/// `--context off` is the default policy, and it still reports the context line
+/// under `--trace`: the line is the point, not a signal that a strategy ran.
+#[test]
+fn context_off_still_prints_the_context_line_under_trace() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let mock = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::PartialJson(json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "What is 2 + 2?"}],
+        })))
+        .with_status(200)
+        .with_body(CHAT_TRACE)
+        .create();
+
+    let output = run(kennel(&dir)
+        .args(["What is 2 + 2?", "--context", "off", "--trace"])
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert_eq!(
+        stderr(&output),
+        concat!(
+            "context: strategy=off applied=false kept=1 dropped=0 tokens_est=405 threshold=50000\n",
+            "[trace] step=1 event=provider.request messages=1\n",
+            "[trace] step=1 event=provider.response final=true\n",
+        )
+    );
+}
+
+/// A log below the default threshold is left whole: `summarize` reports
+/// `applied=false` and no summarizer request is made.
+#[test]
+fn context_below_the_threshold_is_not_applied_and_never_summarizes() {
+    let dir = workspace();
+    let mut server = Server::new();
+    let mock = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::PartialJson(json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "What is 2 + 2?"}],
+        })))
+        .expect(1)
+        .with_status(200)
+        .with_body(CHAT_TRACE)
+        .create();
+    // A summarizer request is the only one whose first message is the system
+    // instruction; the small log never produces one.
+    let summarizer = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::PartialJson(json!({
+            "messages": [{"role": "system"}],
+        })))
+        .expect(0)
+        .create();
+
+    let output = run(kennel(&dir)
+        .args(["What is 2 + 2?", "--context", "summarize", "--trace"])
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    mock.assert();
+    summarizer.assert();
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert_eq!(
+        stderr(&output),
+        concat!(
+            "context: strategy=summarize applied=false kept=1 dropped=0 tokens_est=405 \
+             threshold=50000\n",
+            "[trace] step=1 event=provider.request messages=1\n",
+            "[trace] step=1 event=provider.response final=true\n",
+        )
+    );
+}
+
+/// The sliding window end to end, on the replay fixture: the answer, usage and
+/// status are the whole log's, and the trace shows each request's window. The
+/// user's question is preserved before the window at every step, and the only
+/// group left for the window is a tool result whose call the window cut, so the
+/// repair drops it — leaving the preserved question rather than an empty
+/// request.
+#[test]
+fn context_sliding_reports_the_window_and_leaves_stdout_unchanged() {
+    let dir = workspace();
+    let fixture = multi_step_fixture_path();
+    let prompt = "What is 6 times 7, then add the number of days in a week?";
+
+    let output = run(kennel(&dir)
+        .arg(prompt)
+        .args(["--replay", fixture.as_str()])
+        .args(["--context", "sliding:1"])
+        .args(["--context-threshold", "0"])
+        .arg("--trace"));
+
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert_eq!(
+        stdout(&output),
+        concat!(
+            "answer: 49\n",
+            "tokens: prompt=360 completion=50 total=410\n",
+            "status=ok steps=3\n",
+        )
+    );
+    assert_eq!(
+        stderr(&output),
+        concat!(
+            "context: strategy=sliding applied=true kept=1 dropped=0 tokens_est=416 threshold=0\n",
+            "[trace] step=1 event=provider.request messages=1\n",
+            "[trace] step=1 event=tool.call tool=calculator args={\"expression\":\"6*7\"}\n",
+            "[trace] step=1 event=tool.result ok=true output=\"42\"\n",
+            "context: strategy=sliding applied=true kept=1 dropped=2 tokens_est=416 threshold=0\n",
+            "[trace] step=2 event=provider.request messages=1\n",
+            "[trace] step=2 event=tool.call tool=calculator args={\"expression\":\"42+7\"}\n",
+            "[trace] step=2 event=tool.result ok=true output=\"49\"\n",
+            "context: strategy=sliding applied=true kept=1 dropped=4 tokens_est=416 threshold=0\n",
+            "[trace] step=3 event=provider.request messages=1\n",
+            "[trace] step=3 event=provider.response final=true\n",
+        )
+    );
+}
+
+/// Every malformed policy, and every summary policy paired with replay, is a
+/// usage error before the provider is contacted.
+#[test]
+fn a_bad_context_policy_is_a_usage_error_and_makes_no_request() {
+    let dir = workspace();
+    let fixture = multi_step_fixture_path();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["--context"],
+        vec!["--context", "bogus"],
+        vec!["--context", "sliding:0"],
+        vec!["--context", "slide"],
+        vec!["--context", "summarize", "--replay", fixture.as_str()],
+        vec!["--context", "hierarchical:2", "--replay", fixture.as_str()],
+        vec!["--context-threshold"],
+        vec!["--context-threshold", "not-a-number"],
+        vec!["--context-threshold", "99999999999999999999"],
+        vec!["--context-model"],
+        vec!["--context-model", "   "],
+    ];
+
+    for args in cases {
+        let mut server = Server::new();
+        let mock = server.mock("POST", "/chat/completions").expect(0).create();
+
+        let output = run(kennel(&dir)
+            .arg(PROMPT)
+            .args(&args)
+            .env("KENNEL_BASE_URL", server.url())
+            .env("KENNEL_API_KEY", "test")
+            .env("KENNEL_MODEL", "test-model"));
+
+        mock.assert();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "args {args:?} did not exit 2: {:?}",
+            stderr(&output)
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "args {args:?} wrote stdout: {:?}",
+            stdout(&output)
+        );
+        assert!(
+            stderr(&output).contains("Usage"),
+            "args {args:?} did not print usage: {:?}",
+            stderr(&output)
+        );
+    }
+}
+
+/// T-v05-01's summary mock. The log needs two assistant turns before the answer,
+/// because the user turn is preserved and the summary replaces only the middle:
+/// step 1 returns text and a call, step 2 returns text and a second call, and
+/// the summary covers the first round when step 3 builds its request. The
+/// summarized request therefore begins with the user's question, then the
+/// summary system message, then the kept tail; stdout sums all four responses.
+#[test]
+fn context_summarize_makes_one_provider_call_and_sends_the_summary() {
+    const FIRST_ARGUMENTS: &str = TOOL_ARGUMENTS;
+    const SECOND_ARGUMENTS: &str = r#"{"expression":"7006652+0"}"#;
+    const TEXT_AND_CALL: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"Let me compute.","tool_calls":[{"id":"call_1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"1234*5678\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#;
+    const SECOND_TEXT_AND_CALL: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"Now add zero.","tool_calls":[{"id":"call_2","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"7006652+0\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":2}}"#;
+    const SUMMARY: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"The user asked for 1234*5678."},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}"#;
+    const ANSWER: &str = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"7006652"},"finish_reason":"stop"}],"usage":{"prompt_tokens":14,"completion_tokens":21}}"#;
+    const SUMMARIZER: &str = "You summarize an agent's conversation so it can continue with \
+less context. Preserve facts, decisions, tool results and open tasks. Reply with the summary only.";
+
+    let dir = workspace();
+    let mut server = Server::new();
+
+    let first_body = request_body(json!([{"role": "user", "content": PROMPT}]));
+    let second_body = request_body(json!([
+        {"role": "user", "content": PROMPT},
+        {
+            "role": "assistant",
+            "content": "Let me compute.",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "calculator", "arguments": FIRST_ARGUMENTS},
+            }],
+        },
+        {"role": "tool", "content": "7006652", "tool_call_id": "call_1"},
+    ]));
+    // The summarizer reads the middle only: the first round, not the question.
+    // It runs on the `--context-model` the run was given, not the chat model.
+    let summary_body = json!({
+        "model": "summary-model",
+        "messages": [
+            {"role": "system", "content": SUMMARIZER},
+            {
+                "role": "user",
+                "content": format!(
+                    "Conversation:\nassistant: Let me compute.\nassistant calls: \
+                     calculator({FIRST_ARGUMENTS})\ntool: 7006652"
+                ),
+            },
+        ],
+        "tools": [],
+    });
+    let third_body = request_body(json!([
+        {"role": "user", "content": PROMPT},
+        {
+            "role": "system",
+            "content": "Summary of the earlier conversation:\nThe user asked for 1234*5678.",
+        },
+        {
+            "role": "assistant",
+            "content": "Now add zero.",
+            "tool_calls": [{
+                "id": "call_2",
+                "type": "function",
+                "function": {"name": "calculator", "arguments": SECOND_ARGUMENTS},
+            }],
+        },
+        {"role": "tool", "content": "7006652", "tool_call_id": "call_2"},
+    ]));
+
+    let first = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::Json(first_body))
+        .expect(1)
+        .with_status(200)
+        .with_body(TEXT_AND_CALL)
+        .create();
+    let second = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::Json(second_body))
+        .expect(1)
+        .with_status(200)
+        .with_body(SECOND_TEXT_AND_CALL)
+        .create();
+    let summarizer = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::Json(summary_body))
+        .expect(1)
+        .with_status(200)
+        .with_body(SUMMARY)
+        .create();
+    let third = server
+        .mock("POST", "/chat/completions")
+        .match_body(Matcher::Json(third_body))
+        .expect(1)
+        .with_status(200)
+        .with_body(ANSWER)
+        .create();
+
+    let output = run(kennel(&dir)
+        .arg(PROMPT)
+        .args(["--context", "summarize"])
+        .args(["--context-threshold", "0"])
+        .args(["--context-model", "summary-model"])
+        .env("KENNEL_BASE_URL", server.url())
+        .env("KENNEL_API_KEY", "test")
+        .env("KENNEL_MODEL", "test-model"));
+
+    first.assert();
+    second.assert();
+    summarizer.assert();
+    third.assert();
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert_eq!(
+        stdout(&output),
+        "answer: 7006652\ntokens: prompt=41 completion=28 total=69\nstatus=ok steps=3\n"
+    );
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "[tool] calculator {FIRST_ARGUMENTS} -> 7006652\n\
+             [tool] calculator {SECOND_ARGUMENTS} -> 7006652\n"
+        )
     );
 }

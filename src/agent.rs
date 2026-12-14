@@ -2,10 +2,11 @@
 //!
 //! The loop owns the log. `run` starts a fresh [`ExecutionContext`], appends the
 //! user's input, and calls [`Agent::step`] until the log yields a final answer or
-//! the step cap stops it. A step builds the request from the flattened log, sends
-//! it, appends the assistant turn as one agent event, runs each requested tool,
-//! and appends all their results as a second agent event — so the next request is
-//! a fold of what already happened.
+//! the step cap stops it. A step builds the request from the whole flattened log,
+//! lets each [`BeforeLlm`] hook narrow or answer it, sends it, appends the
+//! assistant turn as one agent event, runs each requested tool, and appends all
+//! their results as a second agent event — so the next request is a fold of what
+//! already happened.
 //!
 //! Nothing here prints. Progress is reported through the [`AgentEvent`] callback,
 //! which is the only side channel: the CLI renders the lines, and a test records
@@ -18,9 +19,9 @@ use serde_json::Value;
 
 use crate::callbacks::{ToolCall, ToolCallbacks, ToolDecision, TruncateResults};
 use crate::context::{Author, ContentItem, ExecutionContext, MessageRole, ToolStatus};
-use crate::llm::{Chat, ProviderError, Usage};
+use crate::llm::{Chat, LlmResponse, ProviderError, Usage};
 use crate::registry::ToolRegistry;
-use crate::request::{LlmRequest, ToolChoice};
+use crate::request::{LlmRequest, ToolChoice, estimate_tokens, groups};
 
 /// One agent: its identity, its instructions, the model it talks to, the tools
 /// it may call and the cap that bounds a run.
@@ -36,11 +37,58 @@ pub struct Agent {
     /// keeps the free-text rule; `Some(name)` is structured output: the run ends
     /// only on a successful result from that tool, never on text alone.
     pub output_tool: Option<String>,
+    /// The hooks that see every request before it is sent, in order. Each may
+    /// narrow or rewrite the request, answer in place of the provider, or end the
+    /// run. Empty by default: the request is the full flattened log.
+    before_llm: Vec<Box<dyn BeforeLlm>>,
     /// The run's one hook pair, private so every dispatch has a hook pair.
     /// [`Agent::new`] installs [`TruncateResults`], which caps an observation by
     /// default; [`Agent::with_callbacks`] replaces that pair wholesale, so a
     /// caller that installs its own pair owns the cap.
     callbacks: Box<dyn ToolCallbacks>,
+}
+
+/// What one request did to the log, as the trace prints it.
+///
+/// `kept + dropped` is the number of wire messages the full log would have
+/// produced; `applied` says whether a strategy actually narrowed the request.
+/// The hook supplies this, so a strategy can report its own numbers without the
+/// loop knowing what a strategy is.
+pub struct ContextReport {
+    pub strategy: &'static str,
+    pub applied: bool,
+    pub kept: usize,
+    pub dropped: usize,
+    pub threshold: u32,
+}
+
+/// The result of one [`BeforeLlm`] hook.
+pub struct BeforeLlmOutcome {
+    /// Some(response) means the hook answered: the provider is not called.
+    pub response: Option<LlmResponse>,
+    /// What the trace prints; None leaves the agent's default report.
+    pub report: Option<ContextReport>,
+    /// A hook failure that ends the run (e.g. the summarizer provider failed).
+    pub error: Option<ProviderError>,
+    /// Provider work the hook did itself (e.g. a summarizer call); the run's
+    /// totals include it.
+    pub usage: Usage,
+}
+
+/// A seam between building a request and sending it.
+///
+/// The loop hands the hook the mutable context, the mutable request it just
+/// built from the full log, and the provider the hook may need (a summary
+/// strategy makes its own call). A hook returns at most one of: a response to
+/// use instead of the provider's, a report to trace, or an error that ends the
+/// run. Hooks run in the order they were installed.
+pub trait BeforeLlm {
+    fn before_llm(
+        &mut self,
+        context: &mut ExecutionContext,
+        request: &mut LlmRequest,
+        chat: &dyn Chat,
+    ) -> BeforeLlmOutcome;
 }
 
 /// How a run ended. The terminal status the CLI prints, and the value a caller
@@ -93,6 +141,19 @@ pub struct AgentOutcome {
 /// next one. A provider response is reported after its event is appended, so a
 /// tool-call turn and its results all carry the same number.
 pub enum AgentEvent<'a> {
+    /// The request about to be sent, reported immediately before the call.
+    /// `step` is the step the request belongs to: the first one is 1 while the
+    /// log still says 0, and [`AgentEvent::ProviderResponse`] later reports the
+    /// same number. `report` is what the installed hook made of the log — its
+    /// strategy, whether it applied, the message counts and the threshold —
+    /// and `messages` is the wire message list actually sent, including the
+    /// instructions message when there is one.
+    ProviderRequest {
+        step: u32,
+        report: &'a ContextReport,
+        tokens_est: u32,
+        messages: usize,
+    },
     ProviderResponse {
         step: u32,
         usage: &'a Usage,
@@ -138,8 +199,18 @@ impl Agent {
             tools,
             max_steps,
             output_tool: None,
+            before_llm: Vec::new(),
             callbacks: Box::new(TruncateResults),
         }
+    }
+
+    /// Installs one request hook. Hooks run in installation order; the context
+    /// strategies are installed through this seam (T-v05-01), so the loop has no
+    /// policy of its own.
+    pub fn with_before_llm(mut self, hook: Box<dyn BeforeLlm>) -> Self {
+        self.before_llm.push(hook);
+
+        self
     }
 
     /// Replaces the default result cap with a richer pair. [`TruncateResults`]
@@ -172,7 +243,7 @@ impl Agent {
     /// text when no output tool is configured, and only a successful result from
     /// that tool when one is (T-v03-06).
     pub fn run(
-        &self,
+        &mut self,
         client: &dyn Chat,
         prompt: &str,
         on_event: &mut dyn FnMut(AgentEvent<'_>),
@@ -274,27 +345,33 @@ impl Agent {
             })
     }
 
-    /// One step: build the request from the flattening of the log, think, append
-    /// the assistant turn, act on each call, append the results. Returns the
-    /// provider error that ended the step, if any.
+    /// One step: build the request from the flattening of the log, run the hooks,
+    /// think, append the assistant turn, act on each call, append the results.
+    /// Returns the provider error that ended the step, if any.
     ///
     /// The caller owns `usage` so the run's totals span every request. The
     /// request's `tool_choice` is left `None` unless a structured-output tool is
     /// configured, which forces `required`: the model must call a tool rather
     /// than answer in free text.
+    ///
+    /// The request is the full flattened log first; each installed [`BeforeLlm`]
+    /// hook then sees it and may narrow it, answer in its place, or fail the run.
+    /// A summary strategy's one provider call happens inside its hook, and the
+    /// log is only read, so every later step still folds what happened. Whatever
+    /// a hook reports as its own [`BeforeLlmOutcome::usage`] is summed into the
+    /// run's totals before the hook's error or answer is acted on.
     pub fn step(
-        &self,
+        &mut self,
         client: &dyn Chat,
         context: &mut ExecutionContext,
         usage: &mut Usage,
         on_event: &mut dyn FnMut(AgentEvent<'_>),
     ) -> Option<ProviderError> {
-        let contents: Vec<ContentItem> = context
+        let contents = context
             .events()
             .iter()
             .flat_map(|event| event.content.iter().cloned())
             .collect();
-
         let mut request = LlmRequest::new(self.model.clone(), contents);
         request.instructions = self.instructions.clone();
         request.tools = self.tools.definitions();
@@ -303,9 +380,57 @@ impl Agent {
             request.tool_choice = Some(ToolChoice::Required);
         }
 
-        let wire = request.wire();
+        let mut report = None;
+        let mut answered = None;
 
-        let response = client.complete(&wire);
+        for hook in &mut self.before_llm {
+            let outcome = hook.before_llm(context, &mut request, client);
+
+            // Whatever the hook spent is part of the run, even when the hook
+            // also failed: the tokens went to the provider either way.
+            usage.prompt_tokens += outcome.usage.prompt_tokens;
+            usage.completion_tokens += outcome.usage.completion_tokens;
+
+            if let Some(error) = outcome.error {
+                return Some(error);
+            }
+
+            if let Some(reported) = outcome.report {
+                report = Some(reported);
+            }
+
+            if let Some(response) = outcome.response {
+                answered = Some(response);
+
+                break;
+            }
+        }
+
+        let report = report.unwrap_or_else(|| ContextReport {
+            strategy: "off",
+            applied: false,
+            kept: groups(&request.contents).len(),
+            dropped: 0,
+            threshold: 0,
+        });
+
+        let wire = request.wire();
+        let messages = wire.messages.len();
+        let tokens_est = estimate_tokens(&wire);
+
+        on_event(AgentEvent::ProviderRequest {
+            step: context.current_step() + 1,
+            report: &report,
+            tokens_est,
+            messages,
+        });
+
+        // A hook that answered replaces the provider call; the response is then
+        // handled exactly as if the provider had returned it.
+        let response = match answered {
+            Some(response) => response,
+            None => client.complete(&wire),
+        };
 
         // A failed call produced no response to report, so there is no
         // `provider.response` event; the run reports `failed` at its own

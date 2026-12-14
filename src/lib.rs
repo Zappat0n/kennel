@@ -6,6 +6,9 @@ pub mod config;
 pub mod context;
 pub mod llm;
 pub mod mcp;
+/// Context strategies: which part of the log one request carries, and the
+/// summary a strategy may need.
+pub mod memory;
 /// Retrieval: ingest, chunk, embed, store and search the corpus.
 ///
 /// Ingest extracts each document whole and, for a PDF, swaps the process-wide

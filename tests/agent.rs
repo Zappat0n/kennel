@@ -9,11 +9,14 @@ use std::cell::Cell;
 use std::process::{Command, Output};
 use std::rc::Rc;
 
-use kennel::agent::{Agent, AgentEvent, AgentOutcome, RunStatus};
+use kennel::agent::{
+    Agent, AgentEvent, AgentOutcome, BeforeLlm, BeforeLlmOutcome, ContextReport, RunStatus,
+};
 use kennel::config::{Config, ENV_API_KEY, Source};
 use kennel::context::{Author, ContentItem, ExecutionContext, MessageRole, ToolStatus};
-use kennel::llm::LlmClient;
+use kennel::llm::{Chat, LlmClient, LlmResponse, ProviderError, Usage};
 use kennel::registry::ToolRegistry;
+use kennel::request::LlmRequest;
 use kennel::tool::{Tool, ToolError};
 use kennel::tools::final_answer::FinalAnswer;
 use mockito::{Matcher, Server};
@@ -50,6 +53,8 @@ fn config(base_url: String) -> Config {
         model: "test-model".to_owned(),
         api_key: "test".to_owned(),
         embedding_model: "text-embedding-3-small".to_owned(),
+        context_model: "test-model".to_owned(),
+        context_threshold: kennel::config::DEFAULT_CONTEXT_THRESHOLD,
         api_key_source: Source::Env(ENV_API_KEY),
     }
 }
@@ -101,6 +106,7 @@ fn step_mock(server: &mut Server, messages: Value, body: &str) -> mockito::Mock 
 /// trace renders without the loop doing any formatting.
 #[derive(Debug, PartialEq, Eq)]
 enum Recorded {
+    Request(u32, String),
     Response(u32, bool),
     Call(u32, String, String),
     Result(u32, String, String, ToolStatus, String),
@@ -109,6 +115,9 @@ enum Recorded {
 
 fn recorder(events: &mut Vec<Recorded>) -> impl FnMut(AgentEvent<'_>) + '_ {
     move |event| match event {
+        AgentEvent::ProviderRequest { step, report, .. } => {
+            events.push(Recorded::Request(step, report.strategy.to_owned()));
+        }
         AgentEvent::ProviderResponse {
             step, final_answer, ..
         } => events.push(Recorded::Response(step, final_answer)),
@@ -141,7 +150,7 @@ fn responses(events: &[Recorded]) -> usize {
 
 /// Runs the loop with a recorder and returns both. The scope ends the callback's
 /// borrow of `events` before the test inspects it.
-fn drive(agent: &Agent, client: &LlmClient, prompt: &str) -> (AgentOutcome, Vec<Recorded>) {
+fn drive(agent: &mut Agent, client: &LlmClient, prompt: &str) -> (AgentOutcome, Vec<Recorded>) {
     let mut events = Vec::new();
     let outcome = {
         let mut on_event = recorder(&mut events);
@@ -158,6 +167,219 @@ fn assistant_message(content: &str) -> ContentItem {
     }
 }
 
+/// A hook that records the log length it saw, proves it was handed a mutable
+/// context, and replaces the request's contents and the trace report.
+struct RewriteHook {
+    seen_len: Rc<Cell<usize>>,
+}
+
+impl BeforeLlm for RewriteHook {
+    fn before_llm(
+        &mut self,
+        context: &mut ExecutionContext,
+        request: &mut LlmRequest,
+        _chat: &dyn Chat,
+    ) -> BeforeLlmOutcome {
+        self.seen_len.set(context.events().len());
+        context.set_state("hook.ran", json!(true));
+        request.contents = vec![ContentItem::Message {
+            role: MessageRole::User,
+            content: "rewritten".to_owned(),
+        }];
+
+        BeforeLlmOutcome {
+            response: None,
+            report: Some(ContextReport {
+                strategy: "custom",
+                applied: true,
+                kept: 1,
+                dropped: 0,
+                threshold: 0,
+            }),
+            error: None,
+            usage: Usage::default(),
+        }
+    }
+}
+
+/// The hook seam's rewrite test: what the hook writes is what the provider
+/// receives, and the report it returns is the one the trace would print.
+#[test]
+fn a_before_llm_hook_rewrites_the_request_and_the_report() {
+    let mut server = Server::new();
+    let mock = step_mock(
+        &mut server,
+        json!([{"role": "user", "content": "rewritten"}]),
+        CHAT_TEXT,
+    );
+    let client = client(&server);
+    let seen_len = Rc::new(Cell::new(0));
+    let mut agent = agent(ToolRegistry::new(), 8).with_before_llm(Box::new(RewriteHook {
+        seen_len: Rc::clone(&seen_len),
+    }));
+
+    let (outcome, events) = drive(&mut agent, &client, PROMPT);
+
+    mock.assert();
+    assert_eq!(outcome.output.as_deref(), Some("ok"));
+    // The hook ran once, before the first response, and saw the log's own
+    // length — the loop did not append anything into the context it handed over.
+    assert_eq!(seen_len.get(), 1, "the hook saw an unexpected log length");
+    assert_eq!(
+        outcome.context.state().get("hook.ran"),
+        Some(&json!(true)),
+        "the hook did not receive a mutable context"
+    );
+    assert_eq!(events[0], Recorded::Request(1, "custom".to_owned()));
+}
+
+/// A hook that answers for the provider: the mock below is never hit, and the
+/// response's usage and text are handled as a provider response.
+struct AnswerHook;
+
+impl BeforeLlm for AnswerHook {
+    fn before_llm(
+        &mut self,
+        _context: &mut ExecutionContext,
+        _request: &mut LlmRequest,
+        _chat: &dyn Chat,
+    ) -> BeforeLlmOutcome {
+        BeforeLlmOutcome {
+            response: Some(LlmResponse {
+                content: vec![assistant_message("from the hook")],
+                usage: Usage {
+                    prompt_tokens: 3,
+                    completion_tokens: 4,
+                },
+                finish_reason: Some("stop".to_owned()),
+                error: None,
+            }),
+            report: Some(ContextReport {
+                strategy: "hook",
+                applied: true,
+                kept: 1,
+                dropped: 0,
+                threshold: 0,
+            }),
+            error: None,
+            usage: Usage::default(),
+        }
+    }
+}
+
+#[test]
+fn a_before_llm_hook_response_skips_the_provider_call() {
+    let mut server = Server::new();
+    let mock = server.mock("POST", "/chat/completions").expect(0).create();
+    let client = client(&server);
+    let mut agent = agent(ToolRegistry::new(), 8).with_before_llm(Box::new(AnswerHook));
+
+    let (outcome, events) = drive(&mut agent, &client, PROMPT);
+
+    mock.assert();
+    assert_eq!(outcome.output.as_deref(), Some("from the hook"));
+    assert_eq!(outcome.usage.prompt_tokens, 3);
+    assert_eq!(outcome.usage.completion_tokens, 4);
+    assert_eq!(outcome.status, RunStatus::Ok);
+    assert_eq!(
+        events,
+        vec![
+            Recorded::Request(1, "hook".to_owned()),
+            Recorded::Response(1, true),
+            Recorded::Finished(RunStatus::Ok),
+        ]
+    );
+}
+
+/// A hook that does provider work of its own — a summarizer call — without
+/// answering: what it spent belongs to the run, on top of the provider's own.
+struct SpendHook;
+
+impl BeforeLlm for SpendHook {
+    fn before_llm(
+        &mut self,
+        _context: &mut ExecutionContext,
+        _request: &mut LlmRequest,
+        _chat: &dyn Chat,
+    ) -> BeforeLlmOutcome {
+        BeforeLlmOutcome {
+            response: None,
+            report: None,
+            error: None,
+            usage: Usage {
+                prompt_tokens: 7,
+                completion_tokens: 3,
+            },
+        }
+    }
+}
+
+#[test]
+fn a_before_llm_hook_usage_is_summed_into_the_run_totals() {
+    let mut server = Server::new();
+    let mock = step_mock(
+        &mut server,
+        json!([{"role": "user", "content": PROMPT}]),
+        CHAT_TEXT,
+    );
+    let client = client(&server);
+    let mut agent = agent(ToolRegistry::new(), 8).with_before_llm(Box::new(SpendHook));
+
+    let (outcome, _) = drive(&mut agent, &client, PROMPT);
+
+    mock.assert();
+    assert_eq!(outcome.output.as_deref(), Some("ok"));
+    // `CHAT_TEXT` is 5 prompt / 2 completion; the hook added 7 / 3.
+    assert_eq!(
+        outcome.usage,
+        Usage {
+            prompt_tokens: 12,
+            completion_tokens: 5,
+        }
+    );
+}
+
+/// A hook that fails the run before the provider is called.
+struct FailHook;
+
+impl BeforeLlm for FailHook {
+    fn before_llm(
+        &mut self,
+        _context: &mut ExecutionContext,
+        _request: &mut LlmRequest,
+        _chat: &dyn Chat,
+    ) -> BeforeLlmOutcome {
+        BeforeLlmOutcome {
+            response: None,
+            report: None,
+            error: Some(ProviderError::Network {
+                message: "hook failed".to_owned(),
+            }),
+            usage: Usage::default(),
+        }
+    }
+}
+
+#[test]
+fn a_before_llm_hook_error_fails_the_run_without_a_request() {
+    let mut server = Server::new();
+    let mock = server.mock("POST", "/chat/completions").expect(0).create();
+    let client = client(&server);
+    let mut agent = agent(ToolRegistry::new(), 8).with_before_llm(Box::new(FailHook));
+
+    let (outcome, events) = drive(&mut agent, &client, PROMPT);
+
+    mock.assert();
+    let error = outcome.error.expect("the hook error is carried");
+    assert!(error.to_string().contains("hook failed"), "error: {error}");
+    assert_eq!(outcome.output, None);
+    assert_eq!(outcome.status, RunStatus::Failed);
+    // Only the user's input, plus whatever the hook itself appended, reached the
+    // log: the loop appended no response.
+    assert_eq!(outcome.context.events().len(), 1);
+    assert_eq!(events.last(), Some(&Recorded::Finished(RunStatus::Failed)));
+}
+
 /// The task's first mock: a text-only answer. One provider call, one response
 /// event, one step, the text as the output and the usage summed.
 #[test]
@@ -169,9 +391,9 @@ fn a_text_answer_run_stops_after_one_step() {
         CHAT_TEXT,
     );
     let client = client(&server);
-    let agent = agent(ToolRegistry::new(), 8);
+    let mut agent = agent(ToolRegistry::new(), 8);
 
-    let (outcome, events) = drive(&agent, &client, PROMPT);
+    let (outcome, events) = drive(&mut agent, &client, PROMPT);
 
     mock.assert();
     assert_eq!(outcome.output.as_deref(), Some("ok"));
@@ -198,6 +420,7 @@ fn a_text_answer_run_stops_after_one_step() {
     assert_eq!(
         events,
         vec![
+            Recorded::Request(1, "off".to_owned()),
             Recorded::Response(1, true),
             Recorded::Finished(RunStatus::Ok),
         ]
@@ -233,9 +456,9 @@ fn a_tool_call_then_an_answer_is_two_steps() {
         CHAT_ANSWER,
     );
     let client = client(&server);
-    let agent = agent(kennel::tools::registry(), 8);
+    let mut agent = agent(kennel::tools::registry(), 8);
 
-    let (outcome, events) = drive(&agent, &client, PROMPT);
+    let (outcome, events) = drive(&mut agent, &client, PROMPT);
 
     first.assert();
     second.assert();
@@ -251,6 +474,7 @@ fn a_tool_call_then_an_answer_is_two_steps() {
     assert_eq!(
         events,
         vec![
+            Recorded::Request(1, "off".to_owned()),
             Recorded::Response(1, false),
             Recorded::Call(
                 1,
@@ -264,6 +488,7 @@ fn a_tool_call_then_an_answer_is_two_steps() {
                 ToolStatus::Success,
                 "42".to_owned(),
             ),
+            Recorded::Request(2, "off".to_owned()),
             Recorded::Response(2, true),
             Recorded::Finished(RunStatus::Ok),
         ]
@@ -295,6 +520,59 @@ fn a_tool_call_then_an_answer_is_two_steps() {
     assert_eq!(log[3].content, vec![assistant_message("42")]);
 }
 
+/// The context report is emitted before the call it describes, and its step is
+/// the one the following response reports: request 1 precedes response 1, and
+/// request 2 precedes response 2.
+#[test]
+fn a_provider_request_is_reported_before_its_response() {
+    let mut server = Server::new();
+    let first = step_mock(
+        &mut server,
+        json!([{"role": "user", "content": PROMPT}]),
+        CHAT_TEXT_AND_CALL,
+    );
+    let second = step_mock(
+        &mut server,
+        json!([
+            {"role": "user", "content": PROMPT},
+            {
+                "role": "assistant",
+                "content": "Let me compute.",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "calculator", "arguments": r#"{"expression":"6*7"}"#},
+                }],
+            },
+            {"role": "tool", "content": "42", "tool_call_id": "call_1"},
+        ]),
+        CHAT_ANSWER,
+    );
+    let client = client(&server);
+    let mut agent = agent(kennel::tools::registry(), 8);
+
+    let (_, events) = drive(&mut agent, &client, PROMPT);
+
+    first.assert();
+    second.assert();
+
+    for step in [1, 2] {
+        let request = events
+            .iter()
+            .position(|event| *event == Recorded::Request(step, "off".to_owned()))
+            .unwrap_or_else(|| panic!("no request for step {step}: {events:?}"));
+        let response = events
+            .iter()
+            .position(|event| matches!(event, Recorded::Response(reported, _) if *reported == step))
+            .unwrap_or_else(|| panic!("no response for step {step}: {events:?}"));
+
+        assert!(
+            request < response,
+            "step {step}'s request was reported after its response: {events:?}"
+        );
+    }
+}
+
 /// The task's cap mock: a provider that always asks for a tool stops after
 /// `max_steps` requests instead of looping forever, with no output.
 #[test]
@@ -307,9 +585,9 @@ fn the_step_cap_stops_an_endless_tool_loop() {
         .with_body(CHAT_TOOL_CALL)
         .create();
     let client = client(&server);
-    let agent = agent(kennel::tools::registry(), 2);
+    let mut agent = agent(kennel::tools::registry(), 2);
 
-    let (outcome, events) = drive(&agent, &client, PROMPT);
+    let (outcome, events) = drive(&mut agent, &client, PROMPT);
 
     mock.assert();
     assert_eq!(outcome.output, None);
@@ -336,9 +614,9 @@ fn the_step_cap_keeps_the_partial_text_of_a_working_turn() {
         CHAT_TEXT_AND_CALL,
     );
     let client = client(&server);
-    let agent = agent(kennel::tools::registry(), 1);
+    let mut agent = agent(kennel::tools::registry(), 1);
 
-    let (outcome, events) = drive(&agent, &client, PROMPT);
+    let (outcome, events) = drive(&mut agent, &client, PROMPT);
 
     mock.assert();
     assert_eq!(outcome.output, None);
@@ -418,9 +696,9 @@ fn structured_output_retries_an_invalid_payload_and_ends_on_the_valid_one() {
     );
 
     let client = client(&server);
-    let agent = agent(registry, 8).with_output_tool("final_answer");
+    let mut agent = agent(registry, 8).with_output_tool("final_answer");
 
-    let (outcome, events) = drive(&agent, &client, PROMPT);
+    let (outcome, events) = drive(&mut agent, &client, PROMPT);
 
     first.assert();
     second.assert();
@@ -435,7 +713,9 @@ fn structured_output_retries_an_invalid_payload_and_ends_on_the_valid_one() {
     // The text-only turn did not end the run, so the trace never gains a
     // `final=true` line for it.
     assert_eq!(
-        events.first(),
+        events
+            .iter()
+            .find(|event| matches!(event, Recorded::Response(..))),
         Some(&Recorded::Response(1, false)),
         "a text-only turn under a schema reported final=true"
     );
@@ -487,9 +767,9 @@ fn free_text_never_finishes_a_run_with_a_schema_set() {
         CHAT_FREE_TEXT,
     );
     let client = client(&server);
-    let agent = agent(structured_registry(), 1).with_output_tool("final_answer");
+    let mut agent = agent(structured_registry(), 1).with_output_tool("final_answer");
 
-    let (outcome, events) = drive(&agent, &client, PROMPT);
+    let (outcome, events) = drive(&mut agent, &client, PROMPT);
 
     mock.assert();
     assert_eq!(outcome.output, None);
@@ -502,6 +782,7 @@ fn free_text_never_finishes_a_run_with_a_schema_set() {
     assert_eq!(
         events,
         vec![
+            Recorded::Request(1, "off".to_owned()),
             Recorded::Response(1, false),
             Recorded::Finished(RunStatus::MaxSteps),
         ]
@@ -585,9 +866,9 @@ fn invalid_arguments_never_run_the_tool_and_the_run_continues() {
         retry,
     );
     let client = client(&server);
-    let agent = agent(registry, 8);
+    let mut agent = agent(registry, 8);
 
-    let (outcome, events) = drive(&agent, &client, PROMPT);
+    let (outcome, events) = drive(&mut agent, &client, PROMPT);
 
     first.assert();
     second.assert();
@@ -645,9 +926,9 @@ fn a_provider_error_returns_an_error_and_no_output() {
         .with_body(ERROR_401)
         .create();
     let client = client(&server);
-    let agent = agent(ToolRegistry::new(), 8);
+    let mut agent = agent(ToolRegistry::new(), 8);
 
-    let (outcome, events) = drive(&agent, &client, PROMPT);
+    let (outcome, events) = drive(&mut agent, &client, PROMPT);
 
     mock.assert();
     let error = outcome.error.expect("the 401 is an error value");

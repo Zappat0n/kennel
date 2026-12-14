@@ -23,7 +23,9 @@ fn kennel(dir: &TempDir) -> Command {
         .current_dir(dir.path())
         .env_remove("KENNEL_API_KEY")
         .env_remove("KENNEL_BASE_URL")
-        .env_remove("KENNEL_MODEL");
+        .env_remove("KENNEL_MODEL")
+        .env_remove("KENNEL_CONTEXT_MODEL")
+        .env_remove("KENNEL_CONTEXT_THRESHOLD");
     command
 }
 
@@ -194,6 +196,88 @@ fn each_field_resolves_independently() {
     assert!(
         stdout.contains("source    KENNEL_API_KEY\n"),
         "key source should be the environment: {stdout:?}"
+    );
+}
+
+#[test]
+fn the_context_defaults_follow_the_chat_model_and_the_built_in_threshold() {
+    let dir = workspace();
+
+    let output = run(kennel(&dir)
+        .env("KENNEL_API_KEY", "sk-env-key")
+        .env("KENNEL_MODEL", "env-model"));
+
+    assert!(output.status.success(), "exit: {}", output.status);
+    let stdout = stdout(&output);
+    assert!(
+        stdout.contains("context   env-model\n"),
+        "the context model did not follow the chat model: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("threshold 50000\n"),
+        "the default threshold is missing: {stdout:?}"
+    );
+}
+
+#[test]
+fn the_context_threshold_reads_the_environment() {
+    let dir = workspace();
+
+    let output = run(kennel(&dir)
+        .env("KENNEL_API_KEY", "sk-env-key")
+        .env("KENNEL_MODEL", "env-model")
+        .env("KENNEL_CONTEXT_THRESHOLD", "1234"));
+
+    assert!(output.status.success(), "exit: {}", output.status);
+    assert!(
+        stdout(&output).contains("threshold 1234\n"),
+        "the env threshold is missing: {:?}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn the_file_context_table_supplies_the_model_and_the_threshold() {
+    let dir = workspace();
+    write_config(
+        dir.path(),
+        "[provider]\napi_key = \"sk-file-key\"\nmodel = \"file-model\"\n\n[context]\nmodel = \"ctx-model\"\nthreshold = 777\n",
+    );
+
+    let output = run(&mut kennel(&dir));
+
+    assert!(output.status.success(), "exit: {}", output.status);
+    let stdout = stdout(&output);
+    assert!(
+        stdout.contains("context   ctx-model\n"),
+        "the file context model is missing: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("threshold 777\n"),
+        "the file threshold is missing: {stdout:?}"
+    );
+}
+
+#[test]
+fn an_invalid_context_threshold_names_the_variable_and_the_value() {
+    let dir = workspace();
+
+    let output = run(kennel(&dir)
+        .env("KENNEL_API_KEY", "sk-env-key")
+        .env("KENNEL_MODEL", "env-model")
+        .env("KENNEL_CONTEXT_THRESHOLD", "lots"));
+
+    assert_eq!(output.status.code(), Some(2), "exit code is not 2");
+    assert!(output.stdout.is_empty(), "stdout is not empty");
+
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("KENNEL_CONTEXT_THRESHOLD"),
+        "the message does not name the variable: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("lots"),
+        "the message does not name the value: {stderr:?}"
     );
 }
 
