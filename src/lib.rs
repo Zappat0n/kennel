@@ -1,6 +1,7 @@
 //! Library surface shared by the `kennel` binary and its integration tests.
 
 pub mod agent;
+pub mod callbacks;
 pub mod config;
 pub mod context;
 pub mod llm;

@@ -1,10 +1,14 @@
 //! The tools built in v0.2 and v0.4, behind one registry.
 //!
 //! [`registry`] is the only construction path: the CLI and, from T-v02-03, the
-//! agent loop resolve every name through [`ToolRegistry::get`]. Six built-in
-//! tools — the calculator, `http_fetch`, `current_time`, and the three file
-//! tools `list_files`, `read_file` and `unzip_file` — plus the dynamic
+//! agent loop resolve every name through [`ToolRegistry::get`]. Seven built-in
+//! tools — the calculator, `http_fetch`, `current_time`, `delete_file`, and the
+//! three file tools `list_files`, `read_file` and `unzip_file` — plus the dynamic
 //! `final_answer` tool a `--output` run adds for its schema.
+//!
+//! `delete_file` is the example a run gates with `--approve`: it answers a call
+//! without touching the filesystem, so approval can be proven without a
+//! destructive tool (T-v04-06).
 //!
 //! [`search_knowledge`] is deliberately not in [`registry`]: it holds a corpus's
 //! state connection and embedder, so only `kennel ask --corpus <name>` can build
@@ -18,6 +22,7 @@ mod files;
 
 pub mod calculator;
 pub mod current_time;
+pub mod delete_file;
 pub mod final_answer;
 pub mod http_fetch;
 pub mod list_files;
@@ -28,6 +33,7 @@ pub mod unzip_file;
 use crate::registry::ToolRegistry;
 use crate::tools::calculator::Calculator;
 use crate::tools::current_time::CurrentTime;
+use crate::tools::delete_file::DeleteFile;
 use crate::tools::http_fetch::HttpFetch;
 use crate::tools::list_files::ListFiles;
 use crate::tools::read_file::ReadFile;
@@ -44,6 +50,9 @@ pub fn registry() -> ToolRegistry {
     registry
         .register(Box::new(CurrentTime))
         .expect("the built-in current_time registers once");
+    registry
+        .register(Box::new(DeleteFile))
+        .expect("the built-in delete_file registers once");
     registry
         .register(Box::new(HttpFetch))
         .expect("the built-in http_fetch registers once");

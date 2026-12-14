@@ -1,6 +1,6 @@
 # Architecture — Kennel
 
-- **Status:** v0.1–v0.4 are on disk — the binary, config, the provider call, tools, the ReAct agent, the corpus and its embeddings; v0.5 and later are target design, still built in version order.
+- **Status:** v0.1–v0.4 are complete on disk — the binary, config, the provider call, tools, the ReAct agent, the corpus and its embeddings; v0.5 and later are target design, still built in version order.
 - **Scope:** this file is the home for *how*. `docs/prd.md` is *what* and *why*. `docs/tasks.md` is *when* and *proof*.
 - **Decisions:** [ADR 0001](adr/0001-stack.md) stack · [ADR 0002](adr/0002-crate-boundaries.md) one binary until v0.8 · [ADR 0003](adr/0003-sqlite-only.md) SQLite only · [ADR 0004](adr/0004-mcp-client.md) hand-written MCP client · [ADR 0005](adr/0005-pdf-extraction.md) PDF extraction with `pdf-extract` · [ADR 0006](adr/0006-embeddings.md) embeddings and vector search.
 
@@ -19,6 +19,7 @@ One binary crate. Modules appear as the versions need them; nothing is created b
 | `tools` | v0.2 → v0.4 | definitions, schema generation, registry, built-ins, the three confined file tools, the run-scoped `search_knowledge`, MCP adapter |
 | `context` | v0.3 | content items, events, `ExecutionContext`, fold |
 | `agent` | v0.3 | `run`/`step`/`think`/`act`, structured output |
+| `callbacks` | v0.4 | before/after tool hooks, the CLI approval prompt and the 64 KiB result cap |
 | `rag` | v0.4 | ingest, chunk, embed through `/embeddings`, cosine search (`kennel search` and the `search_knowledge` tool's default path), keyword fallback, citations |
 | `state` | v0.4 | the CLI state file: directory resolution, pragmas, corpus schema and its in-place migration |
 | `memory` | v0.5 | context strategies, sessions, long-term memory |
@@ -31,7 +32,7 @@ One binary crate. Modules appear as the versions need them; nothing is created b
 Direction, from the first task to v0.7:
 
 ```
-main ──▶ config, provider, tools, context, agent, rag, state, memory,
+main ──▶ config, provider, tools, context, agent, callbacks, rag, state, memory,
          planning, sandbox, orchestrator, eval
 ```
 
@@ -54,7 +55,11 @@ main ──▶ platform serve | CLI subcommands
 
 ### File-tool root
 
-`tools::files` is the single place the file tools' root is resolved: one root per call, canonicalized per call, and no CLI flag anywhere in the binary. What follows from resolving it from the process rather than from an operator argument is the blast radius, and the decision is to keep it: with no override set, the root is whatever the process can already reach, so a run started inside a directory reads that directory — a `.env`, a state file placed in the tree, the project's source — through `read_file`, and `unzip_file` writes there, because the write tool is offered to the agent loop in every run, ungated. Confining a run today is the operator's `KENNEL_FILE_ROOT`, and that is the whole of the control. The opt-in approval prompt (T-v04-06) is the first point at which a run can be made to ask before `unzip_file` writes — `--approve` names the tool it should stop on — but it gates nothing by default, so a run that names no tools still writes, and the exposure is the operator's to narrow rather than the tool's to refuse.
+`tools::files` is the single place the file tools' root is resolved: one root per call, canonicalized per call, and no CLI flag anywhere in the binary. What follows from resolving it from the process rather than from an operator argument is the blast radius, and the decision is to keep it: with no override set, the root is whatever the process can already reach, so a run started inside a directory reads that directory — a `.env`, a state file placed in the tree, the project's source — through `read_file`, and `unzip_file` writes there, because the write tool is offered to the agent loop in every run, ungated. Confining a run today is the operator's `KENNEL_FILE_ROOT`, and that is the whole of the control. The opt-in approval prompt (T-v04-06) is the first point at which a run can be made to ask before `unzip_file` writes — `--approve` names the tools it should stop on — but it gates nothing by default, so a run that names no tools still writes, and the exposure is the operator's to narrow rather than the tool's to refuse.
+
+### Tool callbacks
+
+`callbacks` is the one place a tool call is bracketed: `before_tool` can deny a call before it runs, `after_tool` rewrites its observation, and the default cap is 65 536 bytes including `\n… [truncated]`. `--approve` names the tools the CLI gates behind one stdin `y/N` prompt; only `y`/`yes` approve, and EOF or a read failure denies. A denial is an ordinary `ToolStatus::Error` result with the text `denied by operator`, not a new content variant and not a run status, so §4's three content items are unchanged and the same process continues. Nothing is gated by default: a run that names no tools writes, reads and unzips exactly as before, and the operator narrows that exposure rather than the tool refusing it.
 
 ## 2. Planned, by version
 
@@ -151,6 +156,8 @@ Statuses: `queued`, `running`, `waiting_approval`, `succeeded`, `failed`, `cance
 A run parked in `waiting_approval` has **no cancel path**: FR-205 scopes cancellation to `queued` and `running`, and no worker exists to observe a flag while parked. It is resolved by approve, deny, or expiry (T-v08-08), each of which re-enqueues it as `queued` — where it can then be cancelled.
 
 The event names used in this table (`approval.requested`, `run.finished`) are the v0.8 store's planned names. The content variant for each is defined by the task that adds it in `docs/tasks.md`; §4 lists only what v0.3 ships.
+
+At v0.4 the approval prompt is inline (T-v04-06): there is no `waiting_approval` status, no approval row and no worker. The prompt runs in the same process before the listed tool, a denial is an ordinary `tool_result` observation, and the loop continues to the next request. The parked-run rows above are v0.8.
 
 ## 4. Event schema
 

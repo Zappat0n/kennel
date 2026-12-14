@@ -16,6 +16,7 @@ use std::fmt;
 
 use serde_json::Value;
 
+use crate::callbacks::{ToolCall, ToolCallbacks, ToolDecision, TruncateResults};
 use crate::context::{Author, ContentItem, ExecutionContext, MessageRole, ToolStatus};
 use crate::llm::{Chat, ProviderError, Usage};
 use crate::registry::ToolRegistry;
@@ -35,6 +36,9 @@ pub struct Agent {
     /// keeps the free-text rule; `Some(name)` is structured output: the run ends
     /// only on a successful result from that tool, never on text alone.
     pub output_tool: Option<String>,
+    /// The run's one hook pair. Private so the default cannot be skipped: every
+    /// run has a result cap, whether or not a caller installed more.
+    callbacks: Box<dyn ToolCallbacks>,
 }
 
 /// How a run ended. The terminal status the CLI prints, and the value a caller
@@ -132,7 +136,17 @@ impl Agent {
             tools,
             max_steps,
             output_tool: None,
+            callbacks: Box::new(TruncateResults),
         }
+    }
+
+    /// Replaces the default result cap with a richer pair. [`TruncateResults`]
+    /// is the default; [`crate::callbacks::Approval`] adds the prompt and caps as
+    /// well.
+    pub fn with_callbacks(mut self, callbacks: Box<dyn ToolCallbacks>) -> Self {
+        self.callbacks = callbacks;
+
+        self
     }
 
     /// Declares the tool whose successful call carries a structured answer.
@@ -382,10 +396,15 @@ impl Agent {
     /// answered with an error observation and the tool is never invoked. The
     /// model may correct the arguments on the next turn.
     ///
+    /// The callbacks bracket a call that could actually run: a refused or denied
+    /// call still reaches `after_tool` once, so a cap and a display rule apply to
+    /// every observation alike, but neither hook ever sees unparseable arguments
+    /// — there is no call to approve and nothing the tool could truncate.
+    ///
     /// Returns the result's status, the observation the model receives and the
-    /// observation to display — the last one carries the `error: ` prefix the
-    /// CLI prints, while the model receives a tool failure as `error: …` and an
-    /// invalid call as `invalid arguments: …`.
+    /// observation to display. For a tool failure both carry `error: …`; for a
+    /// denial the text is the operator's own, printed without a prefix, which is
+    /// why `-> denied by operator` reads as a refusal rather than a crash.
     fn act(
         &self,
         context: &ExecutionContext,
@@ -393,13 +412,27 @@ impl Agent {
         arguments: &Value,
     ) -> (ToolStatus, String, String) {
         if let Value::Object(_) = arguments {
-            return match self.tools.run(name, context, arguments) {
-                Ok(result) => (ToolStatus::Success, result.clone(), result),
-                Err(error) => {
-                    let observation = format!("error: {error}");
+            let call = ToolCall { name, arguments };
+
+            return match self.callbacks.before_tool(call) {
+                ToolDecision::Deny(text) => {
+                    let observation = self.callbacks.after_tool(call, text);
 
                     (ToolStatus::Error, observation.clone(), observation)
                 }
+                ToolDecision::Run => match self.tools.run(name, context, arguments) {
+                    Ok(result) => {
+                        let observation = self.callbacks.after_tool(call, result);
+
+                        (ToolStatus::Success, observation.clone(), observation)
+                    }
+                    Err(error) => {
+                        let observation =
+                            self.callbacks.after_tool(call, format!("error: {error}"));
+
+                        (ToolStatus::Error, observation.clone(), observation)
+                    }
+                },
             };
         }
 

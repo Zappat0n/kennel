@@ -1,0 +1,12 @@
+[
+  {
+    "model": "replay",
+    "choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "delete_file", "arguments": "{\"path\":\"notes.md\"}"}}]}, "finish_reason": "tool_calls"}],
+    "usage": {"prompt_tokens": 120, "completion_tokens": 10}
+  },
+  {
+    "model": "replay",
+    "choices": [{"message": {"role": "assistant", "content": "The file was not deleted."}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 30, "completion_tokens": 5}
+  }
+]

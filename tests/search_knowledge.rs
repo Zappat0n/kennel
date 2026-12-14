@@ -286,6 +286,7 @@ fn a_cited_answer_names_the_chunk_the_tool_returned() {
         [
             "calculator",
             "current_time",
+            "delete_file",
             "http_fetch",
             "list_files",
             "read_file",
