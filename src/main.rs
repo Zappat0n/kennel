@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use kennel::agent::{Agent, AgentEvent, RunStatus};
+use kennel::callbacks::Approval;
 use kennel::config::{self, Overrides};
 use kennel::context::{ContentItem, Event, ExecutionContext, MessageRole, ToolStatus};
 use kennel::llm::{Chat, LlmClient};
@@ -60,6 +61,8 @@ enum Command {
         replay: Option<String>,
         /// The knowledge base this run may search through `search_knowledge`.
         corpus: Option<String>,
+        /// The tools the operator must approve before each call.
+        approve: Vec<String>,
     },
     ToolSchema(String),
     ToolRun {
@@ -115,9 +118,9 @@ struct McpSpec {
 
 /// The optional wiring a run may be given beyond its prompt and provider.
 ///
-/// The three travel together because they are one decision — what this run is
-/// attached to — and one value keeps [`ask`]'s signature readable rather than
-/// four more positional parameters.
+/// The four travel together because they are one decision — what this run is
+/// attached to — and one value keeps [`ask`]'s signature readable rather than a
+/// positional parameter each.
 struct RunAttachments<'a> {
     /// The JSON Schema file that makes the answer structured.
     output: Option<&'a str>,
@@ -125,6 +128,8 @@ struct RunAttachments<'a> {
     replay: Option<&'a str>,
     /// The knowledge base `search_knowledge` reads.
     corpus: Option<&'a str>,
+    /// The tools the operator approves at stdin before each call.
+    approve: &'a [String],
 }
 
 /// The provider one run talks to, live or recorded.
@@ -204,6 +209,7 @@ fn main() -> ExitCode {
             output,
             replay,
             corpus,
+            approve,
         } => ask(
             &prompt,
             overrides,
@@ -214,6 +220,7 @@ fn main() -> ExitCode {
                 output: output.as_deref(),
                 replay: replay.as_deref(),
                 corpus: corpus.as_deref(),
+                approve: &approve,
             },
         ),
         Command::ToolSchema(name) => tool_schema(&name),
@@ -315,6 +322,12 @@ fn parse_provider(args: &[String]) -> Command {
 /// tool is registered and the agent is instructed to cite its results. Its value is
 /// required and non-blank, and it is refused together with `--replay`, which by
 /// contract resolves no config and reaches no network.
+///
+/// `--approve <tool[,tool…]>` gates the named tools behind a prompt on stdin and
+/// may repeat; the values accumulate. Each value is a comma-separated list, and
+/// an empty entry anywhere in it — a blank value, a leading or trailing comma —
+/// is a usage error rather than a gate that silently covers nothing. A name no
+/// tool carries is not checked against the registry: it simply never prompts.
 fn parse_ask(args: &[String]) -> Command {
     let mut overrides = Overrides::default();
     let mut words: Vec<&str> = Vec::new();
@@ -325,6 +338,7 @@ fn parse_ask(args: &[String]) -> Command {
     let mut output: Option<String> = None;
     let mut replay: Option<String> = None;
     let mut corpus: Option<String> = None;
+    let mut approve: Vec<String> = Vec::new();
     let mut rest = args.iter();
 
     while let Some(arg) = rest.next() {
@@ -369,6 +383,24 @@ fn parse_ask(args: &[String]) -> Command {
                     Some(value) => corpus = Some(value.clone()),
                     None => return Command::Usage,
                 }
+                continue;
+            }
+            "--approve" => {
+                let value = match rest.next() {
+                    Some(value) => value,
+                    None => return Command::Usage,
+                };
+
+                for name in value.split(',') {
+                    let name = name.trim();
+
+                    if name.is_empty() {
+                        return Command::Usage;
+                    }
+
+                    approve.push(name.to_owned());
+                }
+
                 continue;
             }
             "--name" => {
@@ -419,6 +451,7 @@ fn parse_ask(args: &[String]) -> Command {
         output,
         replay,
         corpus,
+        approve,
     }
 }
 
@@ -1281,6 +1314,14 @@ fn build_registry(server: Option<McpSpec>) -> Result<ToolRegistry, String> {
 /// which then answers `no hits` without a request. The corpus is attached with
 /// the run's `--base-url`, so the flag reaches both the chat and the embedding
 /// endpoint.
+///
+/// `--approve <tool>` installs the operator gate only when the list is not
+/// empty: a gated run's callbacks are [`Approval`], which caps as well, and a
+/// listed tool additionally stops at stdin before it executes (T-v04-06). An
+/// ungated run keeps the agent's default [`kennel::callbacks::TruncateResults`],
+/// so every run caps an oversized observation whether or not it prompts. A
+/// denial is an observation, not a failed run: the model reads
+/// `denied by operator` and the loop continues.
 fn ask(
     prompt: &str,
     overrides: Overrides,
@@ -1293,6 +1334,7 @@ fn ask(
         output,
         replay,
         corpus,
+        approve,
     } = attachments;
 
     // The embedding client reads the same base URL the chat client does, and
@@ -1368,6 +1410,13 @@ fn ask(
     }
 
     let mut agent = Agent::new("agent", instructions, provider.model(), registry, max_steps);
+
+    // Only an actual gate replaces the default pair: `Approval` caps a result
+    // too, but a run that gates nothing keeps `TruncateResults` and the same cap
+    // either way.
+    if !approve.is_empty() {
+        agent = agent.with_callbacks(Box::new(Approval::new(approve.iter().cloned())));
+    }
 
     if structured {
         agent = agent.with_output_tool(FINAL_ANSWER);

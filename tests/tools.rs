@@ -243,7 +243,7 @@ fn an_unknown_tool_exits_1_on_both_subcommands() {
         assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
         assert_eq!(
             stderr(&output),
-            "error: tool 'nope' is not registered (available: calculator, current_time, http_fetch, list_files, read_file, unzip_file)\n"
+            "error: tool 'nope' is not registered (available: calculator, current_time, delete_file, http_fetch, list_files, read_file, unzip_file)\n"
         );
     }
 }
@@ -256,12 +256,12 @@ fn the_proof_unknown_tool_line_is_exact() {
     assert!(output.stdout.is_empty(), "stdout: {:?}", stdout(&output));
     assert_eq!(
         stderr(&output),
-        "error: tool 'unknown' is not registered (available: calculator, current_time, http_fetch, list_files, read_file, unzip_file)\n"
+        "error: tool 'unknown' is not registered (available: calculator, current_time, delete_file, http_fetch, list_files, read_file, unzip_file)\n"
     );
 }
 
 #[test]
-fn the_tools_list_command_prints_the_six_aligned_lines() {
+fn the_tools_list_command_prints_the_seven_aligned_lines() {
     let output = kennel(&["tools", "list"]);
 
     assert!(output.status.success(), "exit: {}", output.status);
@@ -270,6 +270,7 @@ fn the_tools_list_command_prints_the_six_aligned_lines() {
         concat!(
             "calculator    Evaluate an arithmetic expression\n",
             "current_time  Current time in an IANA timezone\n",
+            "delete_file   Delete a file under the file root (example tool: nothing is deleted)\n",
             "http_fetch    Fetch an https URL and report its status, content type and size\n",
             "list_files    List the entries of a directory under the file root\n",
             "read_file     Read a UTF-8 text file under the file root with line numbers\n",
