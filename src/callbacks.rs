@@ -27,8 +27,9 @@ pub struct ToolCall<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolDecision {
     Run,
-    /// The tool never executes. The text is both the observation the model
-    /// receives and the line the CLI displays.
+    /// The tool never executes. The text is the observation the model receives
+    /// and the line the CLI displays, but `after_tool` may still rewrite it like
+    /// any other observation.
     Deny(String),
 }
 

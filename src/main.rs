@@ -1315,11 +1315,13 @@ fn build_registry(server: Option<McpSpec>) -> Result<ToolRegistry, String> {
 /// the run's `--base-url`, so the flag reaches both the chat and the embedding
 /// endpoint.
 ///
-/// `--approve <tool>` installs the operator gate and the result cap in one value:
-/// [`Approval`] is the run's callbacks even when it gates nothing, so every run
-/// caps an oversized observation, and a listed tool additionally stops at stdin
-/// before it executes (T-v04-06). A denial is an observation, not a failed run:
-/// the model reads `denied by operator` and the loop continues.
+/// `--approve <tool>` installs the operator gate only when the list is not
+/// empty: a gated run's callbacks are [`Approval`], which caps as well, and a
+/// listed tool additionally stops at stdin before it executes (T-v04-06). An
+/// ungated run keeps the agent's default [`kennel::callbacks::TruncateResults`],
+/// so every run caps an oversized observation whether or not it prompts. A
+/// denial is an observation, not a failed run: the model reads
+/// `denied by operator` and the loop continues.
 fn ask(
     prompt: &str,
     overrides: Overrides,
@@ -1409,7 +1411,12 @@ fn ask(
 
     let mut agent = Agent::new("agent", instructions, provider.model(), registry, max_steps);
 
-    agent = agent.with_callbacks(Box::new(Approval::new(approve.iter().cloned())));
+    // Only an actual gate replaces the default pair: `Approval` caps a result
+    // too, but a run that gates nothing keeps `TruncateResults` and the same cap
+    // either way.
+    if !approve.is_empty() {
+        agent = agent.with_callbacks(Box::new(Approval::new(approve.iter().cloned())));
+    }
 
     if structured {
         agent = agent.with_output_tool(FINAL_ANSWER);

@@ -36,8 +36,10 @@ pub struct Agent {
     /// keeps the free-text rule; `Some(name)` is structured output: the run ends
     /// only on a successful result from that tool, never on text alone.
     pub output_tool: Option<String>,
-    /// The run's one hook pair. Private so the default cannot be skipped: every
-    /// run has a result cap, whether or not a caller installed more.
+    /// The run's one hook pair, private so every dispatch has a hook pair.
+    /// [`Agent::new`] installs [`TruncateResults`], which caps an observation by
+    /// default; [`Agent::with_callbacks`] replaces that pair wholesale, so a
+    /// caller that installs its own pair owns the cap.
     callbacks: Box<dyn ToolCallbacks>,
 }
 
@@ -401,6 +403,12 @@ impl Agent {
     /// every observation alike, but neither hook ever sees unparseable arguments
     /// — there is no call to approve and nothing the tool could truncate.
     ///
+    /// The one exception is a successful call to the configured output tool:
+    /// [`ToolCallbacks::before_tool`] still applies, so approval still gates it,
+    /// but its result never reaches `after_tool`. That result is the run's
+    /// answer, not an observation, and truncating a schema-valid payload over
+    /// the cap would hand back malformed JSON while the run reported `ok`.
+    ///
     /// Returns the result's status, the observation the model receives and the
     /// observation to display. For a tool failure both carry `error: …`; for a
     /// denial the text is the operator's own, printed without a prefix, which is
@@ -421,6 +429,12 @@ impl Agent {
                     (ToolStatus::Error, observation.clone(), observation)
                 }
                 ToolDecision::Run => match self.tools.run(name, context, arguments) {
+                    // A structured answer is the run's result, not an
+                    // observation: the cap belongs to observations, and
+                    // truncating a valid payload would corrupt the answer.
+                    Ok(result) if self.output_tool.as_deref() == Some(name) => {
+                        (ToolStatus::Success, result.clone(), result)
+                    }
                     Ok(result) => {
                         let observation = self.callbacks.after_tool(call, result);
 

@@ -23,6 +23,7 @@ use kennel::context::{ContentItem, ExecutionContext, MessageRole, ToolStatus};
 use kennel::llm::{Chat, ChatRequest, LlmResponse, Usage};
 use kennel::registry::ToolRegistry;
 use kennel::tool::{Tool, ToolError};
+use kennel::tools::final_answer::FinalAnswer;
 use serde_json::{Value, json};
 
 /// A provider whose answers are handed to it up front: one response per call, in
@@ -315,6 +316,50 @@ fn the_default_agent_truncates_the_result_the_log_and_the_model_see() {
     );
 }
 
+/// A schema-valid answer over the cap is the run's answer, not an observation:
+/// the cap must never truncate it into malformed JSON while the status says ok.
+#[test]
+fn a_structured_answer_over_the_cap_is_not_truncated() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"],
+    });
+    let mut registry = ToolRegistry::new();
+
+    registry
+        .register(Box::new(
+            FinalAnswer::new(schema).expect("the schema compiles"),
+        ))
+        .expect("final_answer registers once");
+
+    let payload = json!({"text": "x".repeat(MAX_TOOL_RESULT_BYTES + 1)});
+    let expected = payload.to_string();
+    let agent =
+        Agent::new("agent", Vec::new(), "test-model", registry, 8).with_output_tool("final_answer");
+    let client = ScriptedChat::new(vec![turn(
+        vec![ContentItem::ToolCall {
+            tool_call_id: "call_1".to_owned(),
+            name: "final_answer".to_owned(),
+            arguments: payload,
+        }],
+        20,
+        4,
+    )]);
+
+    let outcome = run(&agent, &client, "go");
+
+    assert_eq!(outcome.status, RunStatus::Ok);
+    assert_eq!(client.requests().len(), 1);
+    assert_eq!(outcome.output.as_deref(), Some(expected.as_str()));
+    assert!(expected.len() > MAX_TOOL_RESULT_BYTES);
+    assert!(!expected.contains(TRUNCATION_MARKER));
+    assert_eq!(
+        stored_result(&outcome),
+        (ToolStatus::Success, vec![expected])
+    );
+}
+
 fn fixture(name: &str) -> String {
     format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
 }
@@ -527,6 +572,64 @@ fn a_tool_outside_the_approval_list_never_prompts() {
         stderr(&output),
         "[tool] delete_file {\"path\":\"notes.md\"} -> deleted 'notes.md' (example tool: no file was removed)\n"
     );
+}
+
+/// A comma-separated list and repeated `--approve` flags name the same gate: the
+/// CLI prompts once per listed call, in call order, and each denial is the line
+/// the operator and the model both see.
+#[test]
+fn a_multi_tool_approval_list_prompts_for_each_listed_tool() {
+    let replay = fixture("approval_multi.json");
+
+    for args in [
+        vec!["--approve", "unzip_file, calculator"],
+        vec!["--approve", "unzip_file", "--approve", "calculator"],
+    ] {
+        let dir = tempfile::tempdir().expect("failed to create a temp directory");
+        copy_archive(dir.path());
+
+        let mut command_args = vec![
+            "ask",
+            "Unzip the archive and add two and two",
+            "--replay",
+            replay.as_str(),
+        ];
+        command_args.extend(args.iter().copied());
+
+        let output = kennel(dir.path(), &command_args, "n\nn\n", Some(dir.path()));
+        let errors = stderr(&output);
+
+        assert!(
+            output.status.success(),
+            "args {args:?} exit: {} stderr: {errors:?}",
+            output.status
+        );
+        assert!(
+            !dir.path().join("archive").exists(),
+            "args {args:?}: a denied call created the destination"
+        );
+        assert_eq!(
+            errors.matches("approve ").count(),
+            2,
+            "args {args:?} prompts: {errors:?}"
+        );
+        assert!(
+            errors.contains("approve unzip_file {\"path\":\"archive.zip\"}? [y/N] "),
+            "args {args:?} stderr: {errors:?}"
+        );
+        assert!(
+            errors.contains("approve calculator {\"expression\":\"2+2\"}? [y/N] "),
+            "args {args:?} stderr: {errors:?}"
+        );
+        assert_eq!(
+            errors
+                .lines()
+                .filter(|line| line.ends_with("-> denied by operator"))
+                .count(),
+            2,
+            "args {args:?} stderr: {errors:?}"
+        );
+    }
 }
 
 /// An empty entry anywhere in `--approve` is a usage error: a gate that silently
