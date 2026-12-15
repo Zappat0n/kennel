@@ -10,7 +10,8 @@ use std::process::{Command, Output};
 use std::rc::Rc;
 
 use kennel::agent::{
-    Agent, AgentEvent, AgentOutcome, BeforeLlm, BeforeLlmOutcome, ContextReport, RunStatus,
+    Agent, AgentEvent, AgentOutcome, BeforeLlm, BeforeLlmOutcome, ContextReport, HookEffect,
+    RunStatus,
 };
 use kennel::config::{Config, ENV_API_KEY, Source};
 use kennel::context::{Author, ContentItem, ExecutionContext, MessageRole, ToolStatus};
@@ -188,16 +189,16 @@ impl BeforeLlm for RewriteHook {
         }];
 
         BeforeLlmOutcome {
-            response: None,
-            report: Some(ContextReport {
-                strategy: "custom",
-                applied: true,
-                kept: 1,
-                dropped: 0,
-                threshold: 0,
-            }),
-            error: None,
             usage: Usage::default(),
+            effect: HookEffect::Continue {
+                report: Some(ContextReport {
+                    strategy: "custom",
+                    applied: true,
+                    kept: 1,
+                    dropped: 0,
+                    threshold: 0,
+                }),
+            },
         }
     }
 }
@@ -245,24 +246,25 @@ impl BeforeLlm for AnswerHook {
         _chat: &dyn Chat,
     ) -> BeforeLlmOutcome {
         BeforeLlmOutcome {
-            response: Some(LlmResponse {
-                content: vec![assistant_message("from the hook")],
-                usage: Usage {
-                    prompt_tokens: 3,
-                    completion_tokens: 4,
-                },
-                finish_reason: Some("stop".to_owned()),
-                error: None,
-            }),
-            report: Some(ContextReport {
-                strategy: "hook",
-                applied: true,
-                kept: 1,
-                dropped: 0,
-                threshold: 0,
-            }),
-            error: None,
             usage: Usage::default(),
+            effect: HookEffect::Answered {
+                response: LlmResponse {
+                    content: vec![assistant_message("from the hook")],
+                    usage: Usage {
+                        prompt_tokens: 3,
+                        completion_tokens: 4,
+                    },
+                    finish_reason: Some("stop".to_owned()),
+                    error: None,
+                },
+                report: Some(ContextReport {
+                    strategy: "hook",
+                    applied: true,
+                    kept: 1,
+                    dropped: 0,
+                    threshold: 0,
+                }),
+            },
         }
     }
 }
@@ -303,13 +305,11 @@ impl BeforeLlm for SpendHook {
         _chat: &dyn Chat,
     ) -> BeforeLlmOutcome {
         BeforeLlmOutcome {
-            response: None,
-            report: None,
-            error: None,
             usage: Usage {
                 prompt_tokens: 7,
                 completion_tokens: 3,
             },
+            effect: HookEffect::Continue { report: None },
         }
     }
 }
@@ -350,12 +350,13 @@ impl BeforeLlm for FailHook {
         _chat: &dyn Chat,
     ) -> BeforeLlmOutcome {
         BeforeLlmOutcome {
-            response: None,
-            report: None,
-            error: Some(ProviderError::Network {
+            usage: Usage {
+                prompt_tokens: 11,
+                completion_tokens: 2,
+            },
+            effect: HookEffect::Failed(ProviderError::Network {
                 message: "hook failed".to_owned(),
             }),
-            usage: Usage::default(),
         }
     }
 }
@@ -374,6 +375,15 @@ fn a_before_llm_hook_error_fails_the_run_without_a_request() {
     assert!(error.to_string().contains("hook failed"), "error: {error}");
     assert_eq!(outcome.output, None);
     assert_eq!(outcome.status, RunStatus::Failed);
+    // The failed hook spent its own provider work, and no provider call
+    // happened, so that spend is the whole run total.
+    assert_eq!(
+        outcome.usage,
+        Usage {
+            prompt_tokens: 11,
+            completion_tokens: 2,
+        }
+    );
     // Only the user's input, plus whatever the hook itself appended, reached the
     // log: the loop appended no response.
     assert_eq!(outcome.context.events().len(), 1);

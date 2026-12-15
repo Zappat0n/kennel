@@ -6,10 +6,12 @@
 
 use std::cell::RefCell;
 
-use kennel::agent::BeforeLlm;
+use kennel::agent::{BeforeLlm, HookEffect};
 use kennel::context::{Author, ContentItem, ExecutionContext, MessageRole, ToolStatus};
-use kennel::llm::{Chat, ChatRequest, LlmResponse, Message, Usage};
-use kennel::memory::{Built, ContextOptimizer, Policy, build_request, prepare_summary};
+use kennel::llm::{Chat, ChatRequest, LlmResponse, Message, ProviderError, Usage};
+use kennel::memory::{
+    Built, ContextOptimizer, Policy, SummaryError, build_request, prepare_summary,
+};
 use kennel::request::{LlmRequest, estimate_tokens, groups};
 use serde_json::{Value, json};
 
@@ -698,7 +700,10 @@ fn optimizer_below_the_threshold_leaves_the_request_unchanged() {
     let outcome = optimizer.before_llm(&mut context, &mut request, &chat);
 
     assert_eq!(request.contents, full, "the request was narrowed");
-    let report = outcome.report.expect("a report is always returned");
+    let report = match outcome.effect {
+        HookEffect::Continue { report } => report.expect("a report is always returned"),
+        _ => panic!("expected the optimizer to continue"),
+    };
     assert!(!report.applied);
     assert_eq!(report.strategy, "sliding");
     assert_eq!(report.kept, groups(&full).len());
@@ -722,7 +727,10 @@ fn optimizer_at_the_threshold_applies_the_policy() {
 
     let expected = build_request(&context, &Policy::Sliding { keep: 2 });
     assert_eq!(request.contents, expected.contents);
-    let report = outcome.report.expect("a report is always returned");
+    let report = match outcome.effect {
+        HookEffect::Continue { report } => report.expect("a report is always returned"),
+        _ => panic!("expected the optimizer to continue"),
+    };
     assert!(report.applied);
     assert_eq!(report.strategy, "sliding");
     assert_eq!(report.kept, expected.kept);
@@ -739,7 +747,11 @@ fn optimizer_with_a_zero_threshold_always_applies() {
 
     let outcome = optimizer.before_llm(&mut context, &mut request, &chat);
 
-    assert!(outcome.report.expect("a report is always returned").applied);
+    let report = match outcome.effect {
+        HookEffect::Continue { report } => report.expect("a report is always returned"),
+        _ => panic!("expected the optimizer to continue"),
+    };
+    assert!(report.applied);
     assert_eq!(
         request.contents,
         build_request(&context, &Policy::Sliding { keep: 1 }).contents
@@ -757,7 +769,10 @@ fn optimizer_off_never_applies() {
     let outcome = optimizer.before_llm(&mut context, &mut request, &chat);
 
     assert_eq!(request.contents, everything(&context));
-    let report = outcome.report.expect("a report is always returned");
+    let report = match outcome.effect {
+        HookEffect::Continue { report } => report.expect("a report is always returned"),
+        _ => panic!("expected the optimizer to continue"),
+    };
     assert!(!report.applied);
     assert_eq!(report.strategy, "off");
     assert_eq!(report.kept, groups(&everything(&context)).len());
@@ -774,14 +789,22 @@ fn optimizer_reuses_the_cached_build_for_the_same_key() {
 
     let mut first_request = request_for(&context);
     let first = optimizer.before_llm(&mut context, &mut first_request, &chat);
-    assert!(first.report.expect("a report is always returned").applied);
+    let first_report = match first.effect {
+        HookEffect::Continue { report } => report.expect("a report is always returned"),
+        _ => panic!("expected the optimizer to continue"),
+    };
+    assert!(first_report.applied);
     assert_eq!(chat.requests.borrow().len(), 1, "no summary was requested");
 
     // The same log length rebuilds to the same report without a second summary
     // call, which is the cache hit this pins.
     let mut second_request = request_for(&context);
     let second = optimizer.before_llm(&mut context, &mut second_request, &chat);
-    assert!(second.report.expect("a report is always returned").applied);
+    let second_report = match second.effect {
+        HookEffect::Continue { report } => report.expect("a report is always returned"),
+        _ => panic!("expected the optimizer to continue"),
+    };
+    assert!(second_report.applied);
     assert_eq!(
         chat.requests.borrow().len(),
         1,
@@ -836,6 +859,124 @@ fn prepare_summary_starts_at_the_preserved_prefix() {
         context.state().get("context.summary"),
         Some(&Value::String("the middle, summarized".to_owned()))
     );
+}
+
+#[test]
+fn prepare_summary_previews_long_messages_and_tool_results() {
+    let mut context = context(vec![
+        vec![message(MessageRole::User, "What is 7*6?")],
+        vec![
+            message(MessageRole::Assistant, &"a".repeat(600)),
+            tool_call("call_1", "calculator", json!({"expression": "7*6"})),
+        ],
+        vec![tool_result("call_1", "calculator", &[&"b".repeat(300)])],
+        vec![message(MessageRole::Assistant, "The answer is 42.")],
+    ]);
+    let chat = RecordingChat::default();
+
+    prepare_summary(&chat, "m", &mut context, &Policy::Summarize)
+        .expect("the scripted summarizer succeeds");
+
+    let requests = chat.requests.borrow();
+    assert_eq!(requests.len(), 1);
+
+    let prompt = requests[0].messages[1]
+        .content
+        .as_deref()
+        .expect("the summarizer prompt is text");
+
+    assert!(
+        prompt.contains(&format!("assistant: {}", "a".repeat(499) + "…")),
+        "the long assistant message is not capped at 500 chars: {prompt:?}"
+    );
+    assert!(
+        prompt.contains(&format!("tool: {}", "b".repeat(199) + "…")),
+        "the long tool result is not capped at 200 chars: {prompt:?}"
+    );
+    assert!(
+        prompt.contains("calculator({\"expression\":\"7*6\"})"),
+        "the tool-call arguments are missing: {prompt:?}"
+    );
+    assert!(
+        !prompt.contains("The answer is 42."),
+        "the preserved tail was summarized: {prompt:?}"
+    );
+    assert!(
+        !prompt.contains(&"a".repeat(500)),
+        "the long assistant message was sent uncut: {prompt:?}"
+    );
+    assert!(
+        !prompt.contains(&"b".repeat(200)),
+        "the long tool result was sent uncut: {prompt:?}"
+    );
+    assert!(
+        !prompt.contains(&"a".repeat(600)),
+        "the full assistant message was sent verbatim: {prompt:?}"
+    );
+    assert!(
+        !prompt.contains(&"b".repeat(300)),
+        "the full tool result was sent verbatim: {prompt:?}"
+    );
+}
+
+/// A summarizer that answers with no text fails without caching: the spent
+/// usage is carried on the error, and neither state key is written.
+struct EmptySummaryChat;
+
+impl Chat for EmptySummaryChat {
+    fn complete(&self, _request: &ChatRequest) -> LlmResponse {
+        LlmResponse {
+            content: Vec::new(),
+            usage: Usage {
+                prompt_tokens: 9,
+                completion_tokens: 4,
+            },
+            finish_reason: Some("stop".to_owned()),
+            error: None,
+        }
+    }
+}
+
+#[test]
+fn prepare_summary_failure_carries_the_spent_usage() {
+    let mut context = round_then_answer();
+    let chat = EmptySummaryChat;
+
+    let error = prepare_summary(&chat, "m", &mut context, &Policy::Summarize)
+        .expect_err("a summary with no text must fail");
+
+    assert_eq!(
+        error,
+        SummaryError {
+            error: ProviderError::Malformed {
+                message: "the summarizer returned no text".to_owned(),
+            },
+            usage: Usage {
+                prompt_tokens: 9,
+                completion_tokens: 4,
+            },
+        }
+    );
+    assert!(context.state().get("context.summary").is_none());
+    assert!(context.state().get("context.covered").is_none());
+
+    let mut optimizer = ContextOptimizer::new(Policy::Summarize, 0, None);
+    let mut request = request_for(&context);
+    let outcome = optimizer.before_llm(&mut context, &mut request, &chat);
+
+    assert_eq!(
+        outcome.usage,
+        Usage {
+            prompt_tokens: 9,
+            completion_tokens: 4,
+        }
+    );
+    match outcome.effect {
+        HookEffect::Failed(ProviderError::Malformed { message }) => {
+            assert_eq!(message, "the summarizer returned no text");
+        }
+        _ => panic!("expected the optimizer to fail the run"),
+    }
 }
 
 #[test]
@@ -941,11 +1082,7 @@ fn estimate_tokens_counts_call_ids_names_and_arguments() {
 }
 
 fn everything(context: &ExecutionContext) -> Vec<ContentItem> {
-    context
-        .events()
-        .iter()
-        .flat_map(|event| event.content.iter().cloned())
-        .collect()
+    context.contents()
 }
 
 fn wire_message(role: &str, content: Option<&str>) -> Message {

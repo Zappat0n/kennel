@@ -64,24 +64,36 @@ pub struct ContextReport {
 
 /// The result of one [`BeforeLlm`] hook.
 pub struct BeforeLlmOutcome {
-    /// Some(response) means the hook answered: the provider is not called.
-    pub response: Option<LlmResponse>,
-    /// What the trace prints; None leaves the agent's default report.
-    pub report: Option<ContextReport>,
-    /// A hook failure that ends the run (e.g. the summarizer provider failed).
-    pub error: Option<ProviderError>,
     /// Provider work the hook did itself (e.g. a summarizer call); the run's
-    /// totals include it.
+    /// totals include it even when the hook failed.
     pub usage: Usage,
+    /// What the hook decided to do with the request.
+    pub effect: HookEffect,
+}
+
+/// What a hook does after seeing the request. The variants are mutually
+/// exclusive, so a hook cannot both answer and fail, or answer and continue.
+pub enum HookEffect {
+    /// Proceed to the next hook (or the provider). `report` is what the
+    /// trace prints; `None` keeps the agent's default report.
+    Continue { report: Option<ContextReport> },
+    /// Answer in place of the provider; the response is handled exactly as
+    /// a provider response. `report` is what the trace prints.
+    Answered {
+        response: LlmResponse,
+        report: Option<ContextReport>,
+    },
+    /// End the run with this failure before any provider request is sent.
+    Failed(ProviderError),
 }
 
 /// A seam between building a request and sending it.
 ///
 /// The loop hands the hook the mutable context, the mutable request it just
 /// built from the full log, and the provider the hook may need (a summary
-/// strategy makes its own call). A hook returns at most one of: a response to
-/// use instead of the provider's, a report to trace, or an error that ends the
-/// run. Hooks run in the order they were installed.
+/// strategy makes its own call). A hook returns what to do next as a
+/// [`HookEffect`]: continue to the next hook, answer in place of the provider,
+/// or fail the run. Hooks run in the order they were installed.
 pub trait BeforeLlm {
     fn before_llm(
         &mut self,
@@ -355,11 +367,11 @@ impl Agent {
     /// than answer in free text.
     ///
     /// The request is the full flattened log first; each installed [`BeforeLlm`]
-    /// hook then sees it and may narrow it, answer in its place, or fail the run.
+    /// hook then sees it and may continue, answer in its place, or fail the run.
     /// A summary strategy's one provider call happens inside its hook, and the
     /// log is only read, so every later step still folds what happened. Whatever
-    /// a hook reports as its own [`BeforeLlmOutcome::usage`] is summed into the
-    /// run's totals before the hook's error or answer is acted on.
+    /// a hook reports as its own [`BeforeLlmOutcome`] usage is summed into the
+    /// run's totals first, before the hook's effect is acted on.
     pub fn step(
         &mut self,
         client: &dyn Chat,
@@ -367,11 +379,7 @@ impl Agent {
         usage: &mut Usage,
         on_event: &mut dyn FnMut(AgentEvent<'_>),
     ) -> Option<ProviderError> {
-        let contents = context
-            .events()
-            .iter()
-            .flat_map(|event| event.content.iter().cloned())
-            .collect();
+        let contents = context.contents();
         let mut request = LlmRequest::new(self.model.clone(), contents);
         request.instructions = self.instructions.clone();
         request.tools = self.tools.definitions();
@@ -391,18 +399,27 @@ impl Agent {
             usage.prompt_tokens += outcome.usage.prompt_tokens;
             usage.completion_tokens += outcome.usage.completion_tokens;
 
-            if let Some(error) = outcome.error {
-                return Some(error);
-            }
+            match outcome.effect {
+                HookEffect::Failed(error) => {
+                    return Some(error);
+                }
+                HookEffect::Continue { report: reported } => {
+                    if let Some(reported) = reported {
+                        report = Some(reported);
+                    }
+                }
+                HookEffect::Answered {
+                    response,
+                    report: reported,
+                } => {
+                    if let Some(reported) = reported {
+                        report = Some(reported);
+                    }
 
-            if let Some(reported) = outcome.report {
-                report = Some(reported);
-            }
+                    answered = Some(response);
 
-            if let Some(response) = outcome.response {
-                answered = Some(response);
-
-                break;
+                    break;
+                }
             }
         }
 

@@ -26,7 +26,7 @@ use std::fmt;
 
 use serde_json::{Value, json};
 
-use crate::agent::{BeforeLlm, BeforeLlmOutcome, ContextReport};
+use crate::agent::{BeforeLlm, BeforeLlmOutcome, ContextReport, HookEffect};
 use crate::context::{ContentItem, ExecutionContext, MessageRole};
 use crate::llm::{Chat, ChatRequest, Message, ProviderError, Usage};
 use crate::request::{LlmRequest, estimate_tokens, groups};
@@ -40,6 +40,16 @@ const COVERED_KEY: &str = "context.covered";
 /// the end-to-end mock matches this text.
 const SUMMARIZER_INSTRUCTION: &str = "You summarize an agent's conversation so it can continue with \
 less context. Preserve facts, decisions, tool results and open tasks. Reply with the summary only.";
+
+/// Per-message preview cap the summarizer prompt uses, mirroring "Build an AI
+/// Agent (From Scratch)" Listing 6.6 (p. 164). A summarizer that re-sends the
+/// whole middle can exceed the provider window, so each message is previewed.
+const MAX_MESSAGE_PREVIEW_CHARS: usize = 500;
+/// Per-tool-result preview cap the summarizer prompt uses, mirroring "Build an
+/// AI Agent (From Scratch)" Listing 6.6 (p. 164). A summarizer that re-sends
+/// the whole middle can exceed the provider window, so each tool result is
+/// previewed more tightly than other messages.
+const MAX_TOOL_RESULT_PREVIEW_CHARS: usize = 200;
 
 /// How much of the log one request carries.
 ///
@@ -144,7 +154,7 @@ pub struct Built {
 
 /// The request one policy selects. Pure: the context is read, never changed.
 pub fn build_request(context: &ExecutionContext, policy: &Policy) -> Built {
-    let contents = flattened(context);
+    let contents = context.contents();
     let total = groups(&contents).len();
 
     match policy {
@@ -169,9 +179,10 @@ pub fn build_request(context: &ExecutionContext, policy: &Policy) -> Built {
 /// estimated to be large enough to be worth narrowing.
 ///
 /// It implements [`BeforeLlm`], so the loop knows nothing about policies: the
-/// hook reads the request the loop built from the full log, decides whether the
-/// estimate clears the threshold, and — when it does — replaces the request's
-/// contents with what [`build_request`] selects. The log itself is never
+/// hook reads the request the loop built from the full log; `off` returns
+/// immediately without estimating, while every other policy measures the
+/// request and — only when the estimate clears the threshold — replaces the
+/// request's contents with what [`build_request`] selects. The log itself is never
 /// changed; a summary policy caches its text in the context's state and the
 /// next request is built from that.
 ///
@@ -212,21 +223,35 @@ impl BeforeLlm for ContextOptimizer {
         request: &mut LlmRequest,
         chat: &dyn Chat,
     ) -> BeforeLlmOutcome {
-        let full_est = estimate_tokens(&request.wire());
-        let applied = self.policy != Policy::Off && full_est >= self.threshold;
-
-        if !applied {
+        if self.policy == Policy::Off {
             return BeforeLlmOutcome {
-                response: None,
-                report: Some(ContextReport {
-                    strategy: self.policy.name(),
-                    applied: false,
-                    kept: groups(&request.contents).len(),
-                    dropped: 0,
-                    threshold: self.threshold,
-                }),
-                error: None,
                 usage: Usage::default(),
+                effect: HookEffect::Continue {
+                    report: Some(ContextReport {
+                        strategy: self.policy.name(),
+                        applied: false,
+                        kept: groups(&request.contents).len(),
+                        dropped: 0,
+                        threshold: self.threshold,
+                    }),
+                },
+            };
+        }
+
+        let full_est = estimate_tokens(&request.wire());
+
+        if full_est < self.threshold {
+            return BeforeLlmOutcome {
+                usage: Usage::default(),
+                effect: HookEffect::Continue {
+                    report: Some(ContextReport {
+                        strategy: self.policy.name(),
+                        applied: false,
+                        kept: groups(&request.contents).len(),
+                        dropped: 0,
+                        threshold: self.threshold,
+                    }),
+                },
             };
         }
 
@@ -250,12 +275,10 @@ impl BeforeLlm for ContextOptimizer {
 
                     match prepare_summary(chat, model, context, &self.policy) {
                         Ok(spent) => usage = spent.unwrap_or_default(),
-                        Err(error) => {
+                        Err(failure) => {
                             return BeforeLlmOutcome {
-                                response: None,
-                                report: None,
-                                error: Some(error),
-                                usage: Usage::default(),
+                                usage: failure.usage,
+                                effect: HookEffect::Failed(failure.error),
                             };
                         }
                     }
@@ -277,18 +300,25 @@ impl BeforeLlm for ContextOptimizer {
         request.contents = built.contents.clone();
 
         BeforeLlmOutcome {
-            response: None,
-            report: Some(ContextReport {
-                strategy: built.strategy,
-                applied: true,
-                kept: built.kept,
-                dropped: built.dropped,
-                threshold: self.threshold,
-            }),
-            error: None,
             usage,
+            effect: HookEffect::Continue {
+                report: Some(ContextReport {
+                    strategy: built.strategy,
+                    applied: true,
+                    kept: built.kept,
+                    dropped: built.dropped,
+                    threshold: self.threshold,
+                }),
+            },
         }
     }
+}
+
+/// A summarizer call that failed, with whatever that attempt spent.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SummaryError {
+    pub error: ProviderError,
+    pub usage: Usage,
 }
 
 /// Summarizes the middle the policy is about to replace — the gap between the
@@ -299,15 +329,17 @@ impl BeforeLlm for ContextOptimizer {
 /// call summarizes is exactly the middle the next request replaces. The first
 /// user turn is never part of it. `Ok(None)` means there is nothing new to
 /// summarize: the middle is empty, or it is already covered. A provider failure
-/// is returned rather than cached, so a failed summary never leaves a request
-/// believing a middle is covered.
+/// is returned as a [`SummaryError`] carrying the attempt's spent [`Usage`]
+/// — including a response with no usable text — rather than cached, so a
+/// failed summary never leaves a request believing a middle is covered while
+/// the caller can still charge the spend to the run.
 pub fn prepare_summary(
     chat: &dyn Chat,
     model: &str,
     context: &mut ExecutionContext,
     policy: &Policy,
-) -> Result<Option<Usage>, ProviderError> {
-    let contents = flattened(context);
+) -> Result<Option<Usage>, SummaryError> {
+    let contents = context.contents();
 
     let Some((prefix_end, tail_start)) = summary_window(&contents, policy) else {
         return Ok(None);
@@ -357,7 +389,10 @@ pub fn prepare_summary(
     let response = chat.complete(&request);
 
     if let Some(error) = response.error {
-        return Err(error);
+        return Err(SummaryError {
+            error,
+            usage: response.usage,
+        });
     }
 
     let summary = response.content.iter().find_map(|item| match item {
@@ -369,8 +404,11 @@ pub fn prepare_summary(
     });
 
     let Some(summary) = summary else {
-        return Err(ProviderError::Malformed {
-            message: "the summarizer returned no text".to_owned(),
+        return Err(SummaryError {
+            error: ProviderError::Malformed {
+                message: "the summarizer returned no text".to_owned(),
+            },
+            usage: response.usage,
         });
     };
 
@@ -378,15 +416,6 @@ pub fn prepare_summary(
     context.set_state(COVERED_KEY, json!(tail_start as u64));
 
     Ok(Some(response.usage))
-}
-
-/// The log as one ordered item list. The policy ranges index this list.
-fn flattened(context: &ExecutionContext) -> Vec<ContentItem> {
-    context
-        .events()
-        .iter()
-        .flat_map(|event| event.content.iter().cloned())
-        .collect()
 }
 
 /// The trailing window after the preserved prefix, repaired at its left edge.
@@ -663,6 +692,24 @@ fn hierarchical_cutoff(contents: &[ContentItem], recent: usize) -> usize {
         .map_or(contents.len(), |range| range.start)
 }
 
+/// Previews `text` at `max_chars` characters, counting the trailing ellipsis
+/// inside the cap. Returns short text unchanged; longer text keeps its shape
+/// (whitespace and newlines are preserved) truncated to `max_chars - 1`
+/// characters plus `'…'`. A zero cap still yields `"…"` rather than panicking.
+fn preview(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+
+    if max_chars == 0 {
+        return "…".to_owned();
+    }
+
+    let kept: String = text.chars().take(max_chars - 1).collect();
+
+    format!("{kept}…")
+}
+
 /// One wire message rendered as the line the summarizer reads: the role and its
 /// content, then the calls it made. A message that carried both is two lines.
 fn transcript(contents: &[ContentItem], model: &str) -> String {
@@ -681,7 +728,13 @@ fn render_message(message: &Message) -> String {
     let mut lines = Vec::new();
 
     if let Some(content) = &message.content {
-        lines.push(format!("{}: {content}", message.role));
+        let capped = if message.role == "tool" {
+            preview(content, MAX_TOOL_RESULT_PREVIEW_CHARS)
+        } else {
+            preview(content, MAX_MESSAGE_PREVIEW_CHARS)
+        };
+
+        lines.push(format!("{}: {capped}", message.role));
     }
 
     if let Some(calls) = &message.tool_calls {
