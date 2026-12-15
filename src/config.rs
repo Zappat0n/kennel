@@ -13,10 +13,15 @@ use serde::Deserialize;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_EMBEDDING_MODEL: &str = "text-embedding-3-small";
+/// The request size, in estimated tokens, below which a context strategy is not
+/// applied. The estimate is the chars/4 one the trace prints.
+pub const DEFAULT_CONTEXT_THRESHOLD: u32 = 50_000;
 pub const ENV_API_KEY: &str = "KENNEL_API_KEY";
 pub const ENV_BASE_URL: &str = "KENNEL_BASE_URL";
 pub const ENV_MODEL: &str = "KENNEL_MODEL";
 pub const ENV_EMBEDDING_MODEL: &str = "KENNEL_EMBEDDING_MODEL";
+pub const ENV_CONTEXT_MODEL: &str = "KENNEL_CONTEXT_MODEL";
+pub const ENV_CONTEXT_THRESHOLD: &str = "KENNEL_CONTEXT_THRESHOLD";
 pub const CONFIG_FILE: &str = "kennel.toml";
 
 const REDACTED: &str = "set (redacted)";
@@ -51,6 +56,11 @@ pub struct Overrides {
     /// Set by `corpus add --embedding-model` only: every other command takes the
     /// resolved embedding model from the environment, the file or the default.
     pub embedding_model: Option<String>,
+    /// Set by `ask --context-model` only: the model a summary strategy calls.
+    pub context_model: Option<String>,
+    /// Set by `ask --context-threshold` only: the estimate below which a
+    /// strategy is not applied.
+    pub context_threshold: Option<u32>,
 }
 
 pub struct Config {
@@ -59,6 +69,11 @@ pub struct Config {
     /// The model `corpus add` embeds with. A knowledge base pins the model it was
     /// ingested with, so this is the default a new corpus starts from.
     pub embedding_model: String,
+    /// The model a context strategy's summarizer call uses. Defaults to the chat
+    /// model, because a provider that answers chat can summarize its own log.
+    pub context_model: String,
+    /// The estimated request size below which a strategy is not applied.
+    pub context_threshold: u32,
     /// Read by the provider client, which puts it in the `Authorization`
     /// header. It must never reach a rendered value.
     pub api_key: String,
@@ -83,6 +98,8 @@ impl fmt::Debug for Config {
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("embedding_model", &self.embedding_model)
+            .field("context_model", &self.context_model)
+            .field("context_threshold", &self.context_threshold)
             .field("api_key", &REDACTED)
             .field("api_key_source", &self.api_key_source)
             .finish()
@@ -93,6 +110,7 @@ impl fmt::Debug for Config {
 pub enum ConfigError {
     MissingKey,
     MissingModel,
+    ContextThreshold { message: String },
     File { message: String },
 }
 
@@ -101,6 +119,7 @@ impl fmt::Display for ConfigError {
         match self {
             ConfigError::MissingKey => write!(f, "{ENV_API_KEY} is not set"),
             ConfigError::MissingModel => write!(f, "{ENV_MODEL} is not set"),
+            ConfigError::ContextThreshold { message } => f.write_str(message),
             ConfigError::File { message } => write!(f, "{CONFIG_FILE}: {message}"),
         }
     }
@@ -112,6 +131,8 @@ impl std::error::Error for ConfigError {}
 struct FileConfig {
     #[serde(default)]
     provider: FileProvider,
+    #[serde(default)]
+    context: FileContext,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -122,6 +143,12 @@ struct FileProvider {
     embedding_model: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct FileContext {
+    model: Option<String>,
+    threshold: Option<u32>,
+}
+
 /// Resolves every field independently. The API key is checked before the
 /// model, so a run with neither reports the key.
 pub fn resolve(overrides: Overrides) -> Result<Config, ConfigError> {
@@ -129,20 +156,25 @@ pub fn resolve(overrides: Overrides) -> Result<Config, ConfigError> {
     // environment keeps precedence over `.env`.
     let _ = dotenvy::dotenv();
 
-    let provider = read_file()?.provider;
+    let file = read_file()?;
 
-    let (api_key, api_key_source) =
-        pick(overrides.api_key, ENV_API_KEY, provider.api_key).ok_or(ConfigError::MissingKey)?;
+    let (api_key, api_key_source) = pick(overrides.api_key, ENV_API_KEY, file.provider.api_key)
+        .ok_or(ConfigError::MissingKey)?;
 
     let (model, _) =
-        pick(overrides.model, ENV_MODEL, provider.model).ok_or(ConfigError::MissingModel)?;
+        pick(overrides.model, ENV_MODEL, file.provider.model).ok_or(ConfigError::MissingModel)?;
 
     Ok(Config {
-        base_url: resolve_base_url(overrides.base_url, provider.base_url),
+        base_url: resolve_base_url(overrides.base_url, file.provider.base_url),
+        context_model: resolve_context_model(overrides.context_model, file.context.model, &model),
+        context_threshold: resolve_context_threshold(
+            overrides.context_threshold,
+            file.context.threshold,
+        )?,
         model,
         embedding_model: resolve_embedding_model(
             overrides.embedding_model,
-            provider.embedding_model,
+            file.provider.embedding_model,
         ),
         api_key,
         api_key_source,
@@ -186,6 +218,40 @@ fn resolve_embedding_model(flag: Option<String>, file: Option<String>) -> String
     pick(flag, ENV_EMBEDDING_MODEL, file)
         .map(|(value, _)| value)
         .unwrap_or_else(|| DEFAULT_EMBEDDING_MODEL.to_owned())
+}
+
+/// The summarizer model: the flag, the environment or `[context] model`, else
+/// the chat model the run already resolved. A provider that answers chat can
+/// summarize its own log, so this needs no separate default.
+fn resolve_context_model(flag: Option<String>, file: Option<String>, chat_model: &str) -> String {
+    pick(flag, ENV_CONTEXT_MODEL, file)
+        .map(|(value, _)| value)
+        .unwrap_or_else(|| chat_model.to_owned())
+}
+
+/// The threshold: the flag, then the environment parsed as a `u32`, then
+/// `[context] threshold`, then [`DEFAULT_CONTEXT_THRESHOLD`].
+///
+/// The environment carries text, so a value that is not an unsigned integer —
+/// including one that overflows — is a [`ConfigError::ContextThreshold`] naming
+/// the variable and the value rather than a silently ignored setting.
+fn resolve_context_threshold(flag: Option<u32>, file: Option<u32>) -> Result<u32, ConfigError> {
+    if let Some(value) = flag {
+        return Ok(value);
+    }
+
+    if let Some(raw) = non_empty(env::var(ENV_CONTEXT_THRESHOLD).ok()) {
+        return raw
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| ConfigError::ContextThreshold {
+                message: format!(
+                    "{ENV_CONTEXT_THRESHOLD} must be an unsigned integer, got '{raw}'"
+                ),
+            });
+    }
+
+    Ok(file.unwrap_or(DEFAULT_CONTEXT_THRESHOLD))
 }
 
 fn read_file() -> Result<FileConfig, ConfigError> {
@@ -238,6 +304,8 @@ mod tests {
             base_url: DEFAULT_BASE_URL.to_owned(),
             model: "gpt-4.1-mini".to_owned(),
             embedding_model: DEFAULT_EMBEDDING_MODEL.to_owned(),
+            context_model: "gpt-4.1-mini".to_owned(),
+            context_threshold: DEFAULT_CONTEXT_THRESHOLD,
             api_key: "sk-test-DO-NOT-PRINT-0123456789".to_owned(),
             api_key_source: Source::Env(ENV_API_KEY),
         };

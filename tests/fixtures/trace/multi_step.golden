@@ -1,5 +1,11 @@
+context: strategy=off applied=false kept=1 dropped=0 tokens_est=416 threshold=50000
+[trace] step=1 event=provider.request messages=1
 [trace] step=1 event=tool.call tool=calculator args={"expression":"6*7"}
 [trace] step=1 event=tool.result ok=true output="42"
+context: strategy=off applied=false kept=3 dropped=0 tokens_est=426 threshold=50000
+[trace] step=2 event=provider.request messages=3
 [trace] step=2 event=tool.call tool=calculator args={"expression":"42+7"}
 [trace] step=2 event=tool.result ok=true output="49"
+context: strategy=off applied=false kept=5 dropped=0 tokens_est=435 threshold=50000
+[trace] step=3 event=provider.request messages=5
 [trace] step=3 event=provider.response final=true

@@ -14,11 +14,51 @@
 //! - Instructions become the single system message, joined with a blank line,
 //!   and are omitted entirely when there are none.
 
+use std::ops::Range;
+
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::context::{ContentItem, MessageRole};
 use crate::llm::{ChatRequest, FunctionCall, Message, ToolCall};
+
+/// The chars/4 estimate of one request, over its messages and tool definitions.
+///
+/// A placeholder until T-v05-02: it is deliberately naive and deterministic, so
+/// the same request always reports the same number. `chars` counts every
+/// character of content, tool call id, call name and call arguments, plus the
+/// compact JSON of each tool definition; the sum is rounded up per four
+/// characters and saturates rather than wrapping.
+///
+/// It lives here, beside [`LlmRequest::wire`], because both the loop that
+/// reports it and the memory strategies that measure a request read the same
+/// wire body.
+pub fn estimate_tokens(wire: &ChatRequest) -> u32 {
+    let mut chars: u64 = 0;
+
+    for message in &wire.messages {
+        if let Some(content) = &message.content {
+            chars += content.chars().count() as u64;
+        }
+
+        if let Some(id) = &message.tool_call_id {
+            chars += id.chars().count() as u64;
+        }
+
+        if let Some(calls) = &message.tool_calls {
+            for call in calls {
+                chars += call.function.name.chars().count() as u64;
+                chars += call.function.arguments.chars().count() as u64;
+            }
+        }
+    }
+
+    for tool in &wire.tools {
+        chars += serde_json::to_string(tool).map_or(0, |rendered| rendered.chars().count()) as u64;
+    }
+
+    u32::try_from(chars.div_ceil(4)).unwrap_or(u32::MAX)
+}
 
 /// How the provider may use the tools it was given. The variants serialize to
 /// the three strings the OpenAI-compatible wire accepts.
@@ -71,6 +111,8 @@ impl LlmRequest {
         }
     }
 
+    /// One wire message per group, with the instructions message first when
+    /// there are any.
     fn messages(&self) -> Vec<Message> {
         let mut messages = Vec::new();
 
@@ -83,80 +125,118 @@ impl LlmRequest {
             });
         }
 
-        let mut index = 0;
+        messages.extend(
+            groups(&self.contents)
+                .into_iter()
+                .map(|range| wire_message(&self.contents, range)),
+        );
 
-        while index < self.contents.len() {
-            match &self.contents[index] {
-                ContentItem::Message { role, content } => {
-                    let mut calls = Vec::new();
-                    let mut next = index + 1;
+        messages
+    }
+}
 
-                    // Only an assistant turn absorbs the calls that follow it;
-                    // a call after any other role stands on its own.
-                    if *role == MessageRole::Assistant {
-                        while let Some(ContentItem::ToolCall {
-                            tool_call_id,
-                            name,
-                            arguments,
-                        }) = self.contents.get(next)
-                        {
-                            calls.push(wire_call(tool_call_id, name, arguments));
-                            next += 1;
-                        }
+/// The item ranges that each become one wire message, in order.
+///
+/// The three rules are the ones [`LlmRequest::wire`] has always applied: an
+/// assistant `Message` absorbs the `ToolCall`s that follow it, consecutive bare
+/// `ToolCall`s are one call-bearing turn, and every other item — a
+/// `ToolResult`, a non-assistant `Message` — stands alone. The ranges index the
+/// flattened content list, so a caller that slices the log must use the range
+/// start and end rather than a group index.
+pub fn groups(contents: &[ContentItem]) -> Vec<Range<usize>> {
+    let mut groups = Vec::new();
+    let mut index = 0;
+
+    while index < contents.len() {
+        let end = match &contents[index] {
+            ContentItem::Message { role, .. } => {
+                let mut next = index + 1;
+
+                // Only an assistant turn absorbs the calls that follow it; a
+                // call after any other role stands on its own.
+                if *role == MessageRole::Assistant {
+                    while matches!(contents.get(next), Some(ContentItem::ToolCall { .. })) {
+                        next += 1;
                     }
-
-                    messages.push(Message {
-                        role: wire_role(*role).to_owned(),
-                        content: Some(content.clone()),
-                        tool_calls: (!calls.is_empty()).then_some(calls),
-                        tool_call_id: None,
-                    });
-
-                    index = next;
                 }
-                ContentItem::ToolCall { .. } => {
-                    let mut calls = Vec::new();
-                    let mut next = index;
 
-                    // Consecutive calls with no assistant message before them are
-                    // one call-bearing turn with no text.
-                    while let Some(ContentItem::ToolCall {
+                next
+            }
+            ContentItem::ToolCall { .. } => {
+                // Consecutive calls with no assistant message before them are
+                // one call-bearing turn with no text.
+                let mut next = index;
+
+                while matches!(contents.get(next), Some(ContentItem::ToolCall { .. })) {
+                    next += 1;
+                }
+
+                next
+            }
+            ContentItem::ToolResult { .. } => index + 1,
+        };
+
+        groups.push(index..end);
+        index = end;
+    }
+
+    groups
+}
+
+/// One wire message for one group. The group's first item decides the shape;
+/// the calls a group absorbs are the rest of its range.
+fn wire_message(contents: &[ContentItem], range: Range<usize>) -> Message {
+    match &contents[range.start] {
+        ContentItem::Message { role, content } => {
+            let calls: Vec<ToolCall> = contents[range.start + 1..range.end]
+                .iter()
+                .filter_map(|item| match item {
+                    ContentItem::ToolCall {
                         tool_call_id,
                         name,
                         arguments,
-                    }) = self.contents.get(next)
-                    {
-                        calls.push(wire_call(tool_call_id, name, arguments));
-                        next += 1;
-                    }
+                    } => Some(wire_call(tool_call_id, name, arguments)),
+                    _ => None,
+                })
+                .collect();
 
-                    messages.push(Message {
-                        role: "assistant".to_owned(),
-                        content: None,
-                        tool_calls: Some(calls),
-                        tool_call_id: None,
-                    });
-
-                    index = next;
-                }
-                ContentItem::ToolResult {
-                    tool_call_id,
-                    content,
-                    ..
-                } => {
-                    messages.push(Message {
-                        role: "tool".to_owned(),
-                        content: Some(content.join("\n")),
-                        tool_calls: None,
-                        tool_call_id: Some(tool_call_id.clone()),
-                    });
-
-                    index += 1;
-                }
+            Message {
+                role: wire_role(*role).to_owned(),
+                content: Some(content.clone()),
+                tool_calls: (!calls.is_empty()).then_some(calls),
+                tool_call_id: None,
             }
         }
+        ContentItem::ToolCall { .. } => {
+            let calls = contents[range.start..range.end]
+                .iter()
+                .filter_map(|item| match item {
+                    ContentItem::ToolCall {
+                        tool_call_id,
+                        name,
+                        arguments,
+                    } => Some(wire_call(tool_call_id, name, arguments)),
+                    _ => None,
+                })
+                .collect();
 
-        messages
+            Message {
+                role: "assistant".to_owned(),
+                content: None,
+                tool_calls: Some(calls),
+                tool_call_id: None,
+            }
+        }
+        ContentItem::ToolResult {
+            tool_call_id,
+            content,
+            ..
+        } => Message {
+            role: "tool".to_owned(),
+            content: Some(content.join("\n")),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.clone()),
+        },
     }
 }
 

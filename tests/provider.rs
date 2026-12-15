@@ -27,6 +27,8 @@ fn config(base_url: String) -> Config {
         model: "test-model".to_owned(),
         api_key: "test".to_owned(),
         embedding_model: "text-embedding-3-small".to_owned(),
+        context_model: "test-model".to_owned(),
+        context_threshold: kennel::config::DEFAULT_CONTEXT_THRESHOLD,
         api_key_source: Source::Env(ENV_API_KEY),
     }
 }

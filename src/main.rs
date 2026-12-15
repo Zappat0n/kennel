@@ -6,10 +6,11 @@ use std::time::Instant;
 
 use kennel::agent::{Agent, AgentEvent, RunStatus};
 use kennel::callbacks::Approval;
-use kennel::config::{self, Overrides};
+use kennel::config::{self, DEFAULT_CONTEXT_THRESHOLD, Overrides};
 use kennel::context::{ContentItem, Event, ExecutionContext, MessageRole, ToolStatus};
 use kennel::llm::{Chat, LlmClient};
 use kennel::mcp;
+use kennel::memory::{ContextOptimizer, Policy};
 use kennel::rag::{self, ChunkConfig, Hit, Listing};
 use kennel::registry::ToolRegistry;
 use kennel::replay::ReplayClient;
@@ -51,7 +52,9 @@ enum Command {
     },
     Ask {
         prompt: String,
-        overrides: Overrides,
+        /// Boxed because it is the largest field in the enum; the rest of the
+        /// variant stays direct, matching the parser's shape.
+        overrides: Box<Overrides>,
         trace: bool,
         max_steps: u32,
         mcp: Option<McpSpec>,
@@ -63,6 +66,12 @@ enum Command {
         corpus: Option<String>,
         /// The tools the operator must approve before each call.
         approve: Vec<String>,
+        /// How much of the log each request carries.
+        context: Policy,
+        /// The estimated request size below which `context` is not applied.
+        context_threshold: u32,
+        /// The model a summary strategy calls.
+        context_model: Option<String>,
     },
     ToolSchema(String),
     ToolRun {
@@ -118,7 +127,7 @@ struct McpSpec {
 
 /// The optional wiring a run may be given beyond its prompt and provider.
 ///
-/// The four travel together because they are one decision — what this run is
+/// They travel together because they are one decision — what this run is
 /// attached to — and one value keeps [`ask`]'s signature readable rather than a
 /// positional parameter each.
 struct RunAttachments<'a> {
@@ -130,6 +139,22 @@ struct RunAttachments<'a> {
     corpus: Option<&'a str>,
     /// The tools the operator approves at stdin before each call.
     approve: &'a [String],
+    /// How much of the log each request carries.
+    context: Policy,
+    /// The estimated request size below which `context` is not applied.
+    context_threshold: u32,
+    /// The model a summary strategy calls.
+    context_model: Option<String>,
+}
+
+/// The two context knobs a run hands the optimizer.
+///
+/// They travel together because they are one decision — when a strategy applies
+/// and which model summarizes — and one value keeps the provider build's return
+/// readable.
+struct ContextSettings {
+    threshold: u32,
+    model: Option<String>,
 }
 
 /// The provider one run talks to, live or recorded.
@@ -142,36 +167,53 @@ enum RunProvider {
 }
 
 impl RunProvider {
-    /// Resolves the provider before anything is sent.
+    /// Resolves the provider before anything is sent, and with it the two context
+    /// knobs the optimizer reads.
     ///
     /// A replay fixture skips the config entirely — no key, no base URL, no
     /// model — and its model is the fixed `"replay"`, since the recorded
     /// responses ignore the request model. `--model` and `--base-url` are
-    /// therefore accepted but ignored with `--replay`.
+    /// therefore accepted but ignored with `--replay`; the context threshold and
+    /// model fall back to the CLI's own values because there is no config to
+    /// resolve them from.
     ///
     /// The exit codes are the CLI's existing ones: a config or fixture failure
     /// is a usage error (2), while a live client that cannot be built is a
     /// failed call (1).
-    fn build(replay: Option<&str>, overrides: Overrides) -> Result<Self, (ExitCode, String)> {
+    fn build(
+        replay: Option<&str>,
+        overrides: Overrides,
+        fallback: ContextSettings,
+    ) -> Result<(Self, ContextSettings), (ExitCode, String)> {
         if let Some(path) = replay {
             let client =
                 ReplayClient::from_path(path).map_err(|error| (ExitCode::from(2), error))?;
 
-            return Ok(RunProvider::Replay {
-                client,
-                model: "replay".to_owned(),
-            });
+            return Ok((
+                RunProvider::Replay {
+                    client,
+                    model: "replay".to_owned(),
+                },
+                fallback,
+            ));
         }
 
         let config =
             config::resolve(overrides).map_err(|error| (ExitCode::from(2), error.to_string()))?;
         let client =
             LlmClient::new(&config).map_err(|error| (ExitCode::from(1), error.to_string()))?;
+        let settings = ContextSettings {
+            threshold: config.context_threshold,
+            model: Some(config.context_model.clone()),
+        };
 
-        Ok(RunProvider::Live {
-            client,
-            model: config.model,
-        })
+        Ok((
+            RunProvider::Live {
+                client,
+                model: config.model,
+            },
+            settings,
+        ))
     }
 
     fn chat(&self) -> &dyn Chat {
@@ -210,9 +252,12 @@ fn main() -> ExitCode {
             replay,
             corpus,
             approve,
+            context,
+            context_threshold,
+            context_model,
         } => ask(
             &prompt,
-            overrides,
+            *overrides,
             trace,
             max_steps,
             mcp,
@@ -221,6 +266,9 @@ fn main() -> ExitCode {
                 replay: replay.as_deref(),
                 corpus: corpus.as_deref(),
                 approve: &approve,
+                context,
+                context_threshold,
+                context_model,
             },
         ),
         Command::ToolSchema(name) => tool_schema(&name),
@@ -328,6 +376,18 @@ fn parse_provider(args: &[String]) -> Command {
 /// an empty entry anywhere in it — a blank value, a leading or trailing comma —
 /// is a usage error rather than a gate that silently covers nothing. A name no
 /// tool carries is not checked against the registry: it simply never prompts.
+///
+/// `--context <policy>` selects how much of the log each request carries:
+/// `off` (the default), `sliding:N`, `compact`, `summarize` or
+/// `hierarchical:N`. A missing value and a policy the grammar rejects are both
+/// usage errors. The two policies that need a summary are refused together with
+/// `--replay`, which by contract has no live provider to summarize with.
+///
+/// `--context-threshold <u32>` is the estimated request size below which the
+/// policy is not applied; `0` is valid and makes it apply on every request. A
+/// missing value, a non-numeric one or one that overflows `u32` is a usage
+/// error. `--context-model <model>` is the model a summary strategy calls; its
+/// value is required and non-blank.
 fn parse_ask(args: &[String]) -> Command {
     let mut overrides = Overrides::default();
     let mut words: Vec<&str> = Vec::new();
@@ -339,6 +399,9 @@ fn parse_ask(args: &[String]) -> Command {
     let mut replay: Option<String> = None;
     let mut corpus: Option<String> = None;
     let mut approve: Vec<String> = Vec::new();
+    let mut context = Policy::Off;
+    let mut context_threshold = DEFAULT_CONTEXT_THRESHOLD;
+    let mut context_model: Option<String> = None;
     let mut rest = args.iter();
 
     while let Some(arg) = rest.next() {
@@ -381,6 +444,39 @@ fn parse_ask(args: &[String]) -> Command {
             "--corpus" => {
                 match rest.next().filter(|value| !value.trim().is_empty()) {
                     Some(value) => corpus = Some(value.clone()),
+                    None => return Command::Usage,
+                }
+                continue;
+            }
+            "--context" => {
+                let value = match rest.next() {
+                    Some(value) => value,
+                    None => return Command::Usage,
+                };
+
+                context = match Policy::parse(value) {
+                    Ok(policy) => policy,
+                    Err(_) => return Command::Usage,
+                };
+
+                continue;
+            }
+            "--context-threshold" => {
+                match rest.next().and_then(|value| value.parse::<u32>().ok()) {
+                    Some(value) => {
+                        context_threshold = value;
+                        overrides.context_threshold = Some(value);
+                    }
+                    None => return Command::Usage,
+                }
+                continue;
+            }
+            "--context-model" => {
+                match rest.next().filter(|value| !value.trim().is_empty()) {
+                    Some(value) => {
+                        context_model = Some(value.clone());
+                        overrides.context_model = Some(value.clone());
+                    }
                     None => return Command::Usage,
                 }
                 continue;
@@ -436,6 +532,12 @@ fn parse_ask(args: &[String]) -> Command {
         return Command::Usage;
     }
 
+    // A summary policy needs a live provider for its own call; replay has none,
+    // so the pair is refused rather than silently running without the summary.
+    if replay.is_some() && context.needs_summary() {
+        return Command::Usage;
+    }
+
     let mcp = match (mcp_command, mcp_name) {
         (Some(command), name) => Some(McpSpec { command, name }),
         (None, None) => None,
@@ -444,7 +546,7 @@ fn parse_ask(args: &[String]) -> Command {
 
     Command::Ask {
         prompt,
-        overrides,
+        overrides: Box::new(overrides),
         trace,
         max_steps,
         mcp,
@@ -452,6 +554,9 @@ fn parse_ask(args: &[String]) -> Command {
         replay,
         corpus,
         approve,
+        context,
+        context_threshold,
+        context_model,
     }
 }
 
@@ -1180,8 +1285,13 @@ fn config_check(overrides: Overrides) -> ExitCode {
     match config::resolve(overrides) {
         Ok(config) => {
             let report = format!(
-                "base_url  {}\nmodel     {}\nembedding {}\napi_key   set (redacted)\nsource    {}",
-                config.base_url, config.model, config.embedding_model, config.api_key_source
+                "base_url  {}\nmodel     {}\nembedding {}\ncontext   {}\nthreshold {}\napi_key   set (redacted)\nsource    {}",
+                config.base_url,
+                config.model,
+                config.embedding_model,
+                config.context_model,
+                config.context_threshold,
+                config.api_key_source
             );
 
             emit(io::stdout(), &report, ExitCode::SUCCESS)
@@ -1322,6 +1432,13 @@ fn build_registry(server: Option<McpSpec>) -> Result<ToolRegistry, String> {
 /// so every run caps an oversized observation whether or not it prompts. A
 /// denial is an observation, not a failed run: the model reads
 /// `denied by operator` and the loop continues.
+///
+/// `--context <policy>` selects how much of the log each request carries
+/// (T-v05-01), and `--context-threshold` the estimate below which it is not
+/// applied. Under `--trace` every request reports one plain
+/// `context: strategy=… applied=… kept=… dropped=… tokens_est=… threshold=…`
+/// line followed by its `provider.request` line; without `--trace` stderr
+/// carries only the tool lines it always did.
 fn ask(
     prompt: &str,
     overrides: Overrides,
@@ -1335,6 +1452,9 @@ fn ask(
         replay,
         corpus,
         approve,
+        context,
+        context_threshold,
+        context_model,
     } = attachments;
 
     // The embedding client reads the same base URL the chat client does, and
@@ -1342,8 +1462,15 @@ fn ask(
     // `--base-url` flag reach `/embeddings` as well.
     let embedding_base_url = overrides.base_url.clone();
 
-    let provider = match RunProvider::build(replay, overrides) {
-        Ok(provider) => provider,
+    let (provider, context_settings) = match RunProvider::build(
+        replay,
+        overrides,
+        ContextSettings {
+            threshold: context_threshold,
+            model: context_model.clone(),
+        },
+    ) {
+        Ok(built) => built,
         Err((code, error)) => return emit(io::stderr(), &format!("error: {error}"), code),
     };
 
@@ -1409,7 +1536,12 @@ fn ask(
         instructions.push(KNOWLEDGE_INSTRUCTION.to_owned());
     }
 
-    let mut agent = Agent::new("agent", instructions, provider.model(), registry, max_steps);
+    let mut agent = Agent::new("agent", instructions, provider.model(), registry, max_steps)
+        .with_before_llm(Box::new(ContextOptimizer::new(
+            context,
+            context_settings.threshold,
+            context_settings.model,
+        )));
 
     // Only an actual gate replaces the default pair: `Approval` caps a result
     // too, but a run that gates nothing keeps `TruncateResults` and the same cap
@@ -1423,10 +1555,35 @@ fn ask(
     }
 
     let mut on_event = |event: AgentEvent<'_>| match event {
+        // The context report is a plain line, not a trace line: it answers what
+        // the request did to the log before the request's own line arrives. Both
+        // are stderr-only, and neither prints without `--trace`.
+        AgentEvent::ProviderRequest {
+            step,
+            report,
+            tokens_est,
+            messages,
+        } => {
+            if traced {
+                let mut stderr = io::stderr();
+
+                let _ = writeln!(
+                    stderr,
+                    "context: strategy={} applied={} kept={} dropped={} \
+                     tokens_est={tokens_est} threshold={}",
+                    report.strategy, report.applied, report.kept, report.dropped, report.threshold
+                );
+                let _ = stderr.flush();
+
+                trace_line(
+                    &mut trace,
+                    &format!("step={step} event=provider.request messages={messages}"),
+                );
+            }
+        }
         // A tool-call turn is represented by the call and result lines that
         // follow it; only the turn that ended the run is worth a line of its
-        // own. Provider-request lines arrive with the context strategies
-        // (T-v05-01).
+        // own.
         AgentEvent::ProviderResponse {
             step, final_answer, ..
         } => {

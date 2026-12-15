@@ -1,8 +1,8 @@
 # Architecture — Kennel
 
-- **Status:** v0.1–v0.4 are complete on disk — the binary, config, the provider call, tools, the ReAct agent, the corpus and its embeddings; v0.5 and later are target design, still built in version order.
+- **Status:** v0.1–v0.4 are complete on disk — the binary, config, the provider call, tools, the ReAct agent, the corpus and its embeddings; v0.5 is in progress — T-v05-01 (context strategies) is on disk, and sessions and long-term memory follow; v0.6 and later are target design, still built in version order.
 - **Scope:** this file is the home for *how*. `docs/prd.md` is *what* and *why*. `docs/tasks.md` is *when* and *proof*.
-- **Decisions:** [ADR 0001](adr/0001-stack.md) stack · [ADR 0002](adr/0002-crate-boundaries.md) one binary until v0.8 · [ADR 0003](adr/0003-sqlite-only.md) SQLite only · [ADR 0004](adr/0004-mcp-client.md) hand-written MCP client · [ADR 0005](adr/0005-pdf-extraction.md) PDF extraction with `pdf-extract` · [ADR 0006](adr/0006-embeddings.md) embeddings and vector search.
+- **Decisions:** [ADR 0001](adr/0001-stack.md) stack · [ADR 0002](adr/0002-crate-boundaries.md) one binary until v0.8 · [ADR 0003](adr/0003-sqlite-only.md) SQLite only · [ADR 0004](adr/0004-mcp-client.md) hand-written MCP client · [ADR 0005](adr/0005-pdf-extraction.md) PDF extraction with `pdf-extract` · [ADR 0006](adr/0006-embeddings.md) embeddings and vector search · [ADR 0007](adr/0007-context-assembly.md) context assembly.
 
 The module map describes what exists; each contract names the version that builds it, so a later section is still a target. If a section and `docs/tasks.md` disagree, the task file wins.
 
@@ -22,7 +22,7 @@ One binary crate. Modules appear as the versions need them; nothing is created b
 | `callbacks` | v0.4 | before/after tool hooks, the CLI approval prompt and the 64 KiB result cap |
 | `rag` | v0.4 | ingest, chunk, embed through `/embeddings`, cosine search (`kennel search` and the `search_knowledge` tool's default path), keyword fallback, citations |
 | `state` | v0.4 | the CLI state file: directory resolution, pragmas, corpus schema and its in-place migration |
-| `memory` | v0.5 | context strategies, sessions, long-term memory |
+| `memory` | v0.5 | context strategies (`Policy`, the pure `build_request`, `ContextOptimizer` as a before-LLM hook); sessions and long-term memory follow |
 | `planning` | v0.6 | plan and reflect tools |
 | `sandbox` | v0.7 | wasmtime, workspace, skills |
 | `orchestrator` | v0.8 | workflows, agent-as-tool, transfer, A2A |
@@ -206,9 +206,9 @@ A run is the fold, in `seq` order, of its events into an `ExecutionContext` (FR-
 
 - `current_step` — the number of agent-authored events whose content holds no `ToolResult`. One step appends the response event and, when the agent requested tools, a second agent-authored event with the results, so counting agent events would double-count; counting only the events without a `ToolResult` is the step. It is computed from the log on every read and is not stored, so a live context and a fold of its own log cannot disagree.
 - `final_result` — the assistant `Message` of the last event whose content holds neither a `ToolCall` nor a `ToolResult`. An event carrying text *and* a call is a working turn, never the answer.
-- `state` — empty at v0.3. The plan and other state maps arrive with the tasks that own them (T-v06-01, T-v06-02); spend arrives with T-v05-02.
+- `state` — empty at v0.3. The context summary and the index it covers (`context.summary`, `context.covered`) arrive with T-v05-01; spend arrives with T-v05-02; the plan and other state maps arrive with the tasks that own them (T-v06-01, T-v06-02).
 
-This fold is the only source of truth for resume; there is no serializer for the context and no side table it depends on. The `Agent` derives each step's request from the fold and appends the response and its tool results through `ExecutionContext::append`; it holds no request of its own. The provider request is rebuilt from the folded context by the context builder (T-v05-01), which is a pure function — what was sent is derivable, not stored (principle 3).
+This fold is the only source of truth for resume; there is no serializer for the context and no side table it depends on. The `Agent` derives each step's request from the fold and appends the response and its tool results through `ExecutionContext::append`; it holds no request of its own. At v0.5 the loop builds the **full** request from the fold, then offers it to each installed `BeforeLlm` hook (T-v05-01) before rendering it to the wire. A hook may project the request through the pure `build_request(context, policy)`, answer in place of the provider, or fail the run; `build_request` reads the log and never changes it, so the request is still derivable, not stored (principle 3). A summary policy writes its summary text and the covered index into `context.state` (`context.summary`, `context.covered`), which is state, not a new event: the log remains append-only, and the next request is rebuilt from the log plus that cache.
 
 A resumed run (after approval, cancel-check, or crash recovery) continues the same log: the next append takes `MAX(seq) + 1`. That allocation and its `UNIQUE (run_id, seq)` guard are the v0.8 store's behaviour (T-v08-04); the in-memory `append` uses `events.len() + 1`, which is the same rule for a log that starts at 1. A resume never starts a new sequence and never re-emits events it already has.
 
@@ -216,7 +216,7 @@ A resumed run (after approval, cancel-check, or crash recovery) continues the sa
 
 **Built at:** CLI at v0.3 (T-v03-05), UI at v0.8 (T-v08-05). v0.1 prints plain log lines and is replaced by the step-grouped trace, not extended.
 
-The CLI trace is `[trace] step=N event=…` on stderr: one line per tool call and its result, which share the step that produced them, and one `provider.response final=true` line when a response ended the run. The step is the same one the log derives, not a second counter. Stdout carries `answer: …`, the summed `tokens:` line and the terminal `status=… steps=…`, so the trace never pollutes the answer.
+The CLI trace is `[trace] step=N event=…` on stderr: one line per tool call and its result, which share the step that produced them, and one `provider.response final=true` line when a response ended the run. Before each provider call it prints the request's `context:` line — `context: strategy=… applied=… kept=… dropped=… tokens_est=… threshold=…` — then `[trace] step=N event=provider.request messages=N`; both are stderr-only and appear only under `--trace` (T-v05-01). The step is the same one the log derives, not a second counter. Stdout carries `answer: …`, the summed `tokens:` line and the terminal `status=… steps=…`, so the trace never pollutes the answer.
 
 One log, two consumers, no fan-out.
 

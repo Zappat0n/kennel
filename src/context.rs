@@ -201,6 +201,14 @@ impl ExecutionContext {
         &self.events
     }
 
+    /// The log flattened to one ordered content-item list.
+    pub fn contents(&self) -> Vec<ContentItem> {
+        self.events
+            .iter()
+            .flat_map(|event| event.content.iter().cloned())
+            .collect()
+    }
+
     /// Appends one event and returns it. `seq` comes from the log length, the
     /// id is fresh and the timestamp is the clock at append time, so a caller
     /// cannot supply a sequence number that leaves a gap.

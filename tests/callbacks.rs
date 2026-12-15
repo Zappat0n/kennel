@@ -160,7 +160,7 @@ fn single_tool_registry(tool: Box<dyn Tool>) -> ToolRegistry {
     registry
 }
 
-fn run(agent: &Agent, client: &ScriptedChat, prompt: &str) -> AgentOutcome {
+fn run(agent: &mut Agent, client: &ScriptedChat, prompt: &str) -> AgentOutcome {
     let mut on_event = |_event: AgentEvent<'_>| {};
 
     agent.run(client, prompt, &mut on_event)
@@ -190,7 +190,7 @@ fn an_allowed_call_runs_between_before_and_after() {
     let registry = single_tool_registry(Box::new(Probe {
         log: Rc::clone(&log),
     }));
-    let agent = Agent::new("agent", Vec::new(), "test-model", registry, 8).with_callbacks(
+    let mut agent = Agent::new("agent", Vec::new(), "test-model", registry, 8).with_callbacks(
         Box::new(Recorder {
             log: Rc::clone(&log),
             decision: ToolDecision::Run,
@@ -198,7 +198,7 @@ fn an_allowed_call_runs_between_before_and_after() {
     );
     let client = ScriptedChat::new(vec![call("probe", json!({"x": 1})), text("done")]);
 
-    let outcome = run(&agent, &client, "go");
+    let outcome = run(&mut agent, &client, "go");
 
     assert_eq!(outcome.status, RunStatus::Ok);
     assert_eq!(outcome.output.as_deref(), Some("done"));
@@ -221,7 +221,7 @@ fn a_denied_call_never_runs_and_the_run_continues() {
     let registry = single_tool_registry(Box::new(Probe {
         log: Rc::clone(&log),
     }));
-    let agent = Agent::new("agent", Vec::new(), "test-model", registry, 8).with_callbacks(
+    let mut agent = Agent::new("agent", Vec::new(), "test-model", registry, 8).with_callbacks(
         Box::new(Recorder {
             log: Rc::clone(&log),
             decision: ToolDecision::Deny("denied by operator".to_owned()),
@@ -229,7 +229,7 @@ fn a_denied_call_never_runs_and_the_run_continues() {
     );
     let client = ScriptedChat::new(vec![call("probe", json!({"x": 1})), text("done")]);
 
-    let outcome = run(&agent, &client, "go");
+    let outcome = run(&mut agent, &client, "go");
 
     assert_eq!(
         *log.borrow(),
@@ -282,7 +282,7 @@ fn the_default_agent_truncates_the_result_the_log_and_the_model_see() {
         }
     }
 
-    let agent = Agent::new(
+    let mut agent = Agent::new(
         "agent",
         Vec::new(),
         "test-model",
@@ -292,7 +292,7 @@ fn the_default_agent_truncates_the_result_the_log_and_the_model_see() {
     let client = ScriptedChat::new(vec![call("huge", json!({})), text("ok")]);
     let expected = truncate_result("x".repeat(1024 * 1024));
 
-    let outcome = run(&agent, &client, "go");
+    let outcome = run(&mut agent, &client, "go");
 
     assert_eq!(
         stored_result(&outcome),
@@ -335,7 +335,7 @@ fn a_structured_answer_over_the_cap_is_not_truncated() {
 
     let payload = json!({"text": "x".repeat(MAX_TOOL_RESULT_BYTES + 1)});
     let expected = payload.to_string();
-    let agent =
+    let mut agent =
         Agent::new("agent", Vec::new(), "test-model", registry, 8).with_output_tool("final_answer");
     let client = ScriptedChat::new(vec![turn(
         vec![ContentItem::ToolCall {
@@ -347,7 +347,7 @@ fn a_structured_answer_over_the_cap_is_not_truncated() {
         4,
     )]);
 
-    let outcome = run(&agent, &client, "go");
+    let outcome = run(&mut agent, &client, "go");
 
     assert_eq!(outcome.status, RunStatus::Ok);
     assert_eq!(client.requests().len(), 1);
